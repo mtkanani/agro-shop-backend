@@ -87,6 +87,20 @@ class MemoryCache {
 
 const memoryCache = new MemoryCache();
 
+/**
+ * Drop all cached dashboard widgets for a shop. Call from any write path that changes
+ * sales, payments, stock, returns or credit figures.
+ */
+function invalidateDashboardCache(shopId) {
+  if (!shopId) return;
+  for (const key of memoryCache.cache.keys()) {
+    if (key.startsWith('dashboard:') && key.includes(shopId)) {
+      memoryCache.cache.delete(key);
+    }
+  }
+}
+
 module.exports = {
   memoryCache,
+  invalidateDashboardCache,
 };

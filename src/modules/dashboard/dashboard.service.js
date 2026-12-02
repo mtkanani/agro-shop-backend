@@ -1,6 +1,9 @@
 const { prisma } = require('../../config/database');
 const reportService = require('../reports/reports.service');
 const { memoryCache } = require('../../utils/cache');
+const { getPagination, getPaginationMeta } = require('../../utils/pagination');
+const { aggregateSoldItems, aggregateBatchPurchases } = require('../../utils/salesAggregates');
+const { getStockStatusCounts, getLowStockPage } = require('../../utils/stockLevels');
 
 async function getDashboardSummary(shopId, query = {}) {
   if (!shopId) {
@@ -17,22 +20,19 @@ async function getDashboardSummary(shopId, query = {}) {
   const invoiceWhere = { shopId, paymentStatus: { not: 'CANCELLED' } };
   if (dateRange) invoiceWhere.createdAt = dateRange;
 
-  const batchWhere = { shopId };
-  if (dateRange) batchWhere.createdAt = dateRange;
-
   const paymentWhere = { shopId };
   if (dateRange) paymentWhere.createdAt = dateRange;
 
   const [
     salesAgg,
-    invoiceItems,
-    purchasesBatches,
+    cogsRows,
+    purchaseRows,
     farmerAgg,
     overdueAgg,
     farmersCount,
     productsCount,
     variantsCount,
-    stockProducts,
+    stockCounts,
   ] = await Promise.all([
     // Sales aggregation: totalAmount sum and bill count in O(1) DB query
     prisma.invoice.aggregate({
@@ -40,19 +40,10 @@ async function getDashboardSummary(shopId, query = {}) {
       _sum: { totalAmount: true },
       _count: { id: true },
     }),
-    // Minimal query for COGS
-    prisma.invoiceItem.findMany({
-      where: { invoice: invoiceWhere },
-      select: {
-        quantity: true,
-        batch: { select: { purchasePrice: true } },
-      },
-    }),
-    // Restock batches in date range
-    prisma.inventoryBatch.findMany({
-      where: batchWhere,
-      select: { quantity: true, purchasePrice: true },
-    }),
+    // COGS = SUM(qty * batch.purchasePrice), aggregated in the DB
+    aggregateSoldItems({ shopId, dateRange }),
+    // Restock batches value in date range, aggregated in the DB
+    aggregateBatchPurchases({ shopId, dateRange }),
     // Outstanding farmer due
     prisma.farmer.aggregate({
       where: { shopId, khataBalance: { gt: 0 }, isActive: true },
@@ -80,31 +71,19 @@ async function getDashboardSummary(shopId, query = {}) {
     prisma.productVariant.count({
       where: { product: { shopId, isActive: true } },
     }),
-    // Products stock check - select only minStock and batch quantity
-    prisma.product.findMany({
-      where: { shopId, isActive: true },
-      select: {
-        minStock: true,
-        batches: { where: { quantity: { gt: 0 } }, select: { quantity: true } },
-      },
-    }),
+    // Low / out of stock counts computed in the DB
+    getStockStatusCounts(shopId),
   ]);
 
   // 1. Sales Calculation
   const salesAmount = salesAgg._sum.totalAmount || 0;
   const invoiceCount = salesAgg._count.id || 0;
 
-  let costOfGoodsSold = 0;
-  invoiceItems.forEach((item) => {
-    const unitCost = item.batch ? item.batch.purchasePrice : 0;
-    costOfGoodsSold += item.quantity * unitCost;
-  });
+  const costOfGoodsSold = cogsRows[0] ? cogsRows[0].cost : 0;
 
   // 2. Purchases Calculation
-  let purchasesAmount = 0;
-  purchasesBatches.forEach((b) => {
-    purchasesAmount += b.quantity * b.purchasePrice;
-  });
+  const purchasesAmount = purchaseRows[0] ? purchaseRows[0].amount : 0;
+  const purchasesCount = purchaseRows[0] ? purchaseRows[0].count : 0;
 
   // 3. Profit Calculation
   const profitAmount = Math.max(0, salesAmount - costOfGoodsSold);
@@ -114,18 +93,8 @@ async function getDashboardSummary(shopId, query = {}) {
   const farmersWithDue = farmerAgg._count.id || 0;
   const overdue = Math.max(0, (overdueAgg._sum.totalAmount || 0) - (overdueAgg._sum.paidAmount || 0));
 
-  // 5. Inventory Stock Status Calculation
-  let lowStock = 0;
-  let outOfStock = 0;
-
-  stockProducts.forEach((p) => {
-    const totalQty = p.batches.reduce((sum, b) => sum + b.quantity, 0);
-    if (totalQty <= 0) {
-      outOfStock++;
-    } else if (totalQty <= p.minStock) {
-      lowStock++;
-    }
-  });
+  // 5. Inventory Stock Status
+  const { lowStock, outOfStock } = stockCounts;
 
   const result = {
     sales: {
@@ -134,7 +103,7 @@ async function getDashboardSummary(shopId, query = {}) {
     },
     purchases: {
       amount: purchasesAmount,
-      count: purchasesBatches.length,
+      count: purchasesCount,
     },
     profit: {
       amount: profitAmount,
@@ -184,39 +153,48 @@ async function getTopProducts(shopId, query = {}) {
   return result;
 }
 
-async function getLowStockProducts(shopId) {
-  const cacheKey = `dashboard:lowstock:${shopId}`;
+/**
+ * Low / out-of-stock products, paginated (default limit 20), lowest stock first.
+ * Returns { alerts, pagination }.
+ */
+async function getLowStockProducts(shopId, query = {}) {
+  const { page, limit, skip } = getPagination({ page: query.page, limit: query.limit || 20 });
+  const cacheKey = `dashboard:lowstock:${shopId}:${page}:${limit}`;
   const cached = memoryCache.get(cacheKey);
   if (cached) return cached;
 
-  const products = await prisma.product.findMany({
-    where: { shopId, isActive: true },
-    include: {
-      variants: { select: { id: true, variantName: true, sku: true } },
-      batches: { where: { quantity: { gt: 0 } } },
-    },
+  const { rows, total } = await getLowStockPage(shopId, { skip, take: limit });
+  const products = rows.length
+    ? await prisma.product.findMany({
+        where: { id: { in: rows.map((r) => r.id) } },
+        select: {
+          id: true,
+          name: true,
+          shortName: true,
+          code: true,
+          variants: { select: { variantName: true }, take: 1 },
+        },
+      })
+    : [];
+  const productMap = new Map(products.map((p) => [p.id, p]));
+
+  const alerts = rows.map((r) => {
+    const p = productMap.get(r.id) || { name: 'Unknown Product', variants: [] };
+    return {
+      productId: r.id,
+      productName: p.name,
+      shortName: p.shortName || p.name,
+      code: p.code,
+      variant: p.variants && p.variants.length > 0 ? p.variants[0].variantName : 'Default',
+      currentStock: r.stock,
+      minimumStock: r.minStock,
+      status: r.stock <= 0 ? 'OUT_OF_STOCK' : 'LOW_STOCK',
+    };
   });
 
-  const alerts = [];
-  products.forEach((p) => {
-    const totalStock = p.batches.reduce((sum, b) => sum + b.quantity, 0);
-    if (totalStock <= p.minStock) {
-      alerts.push({
-        productId: p.id,
-        productName: p.name,
-        shortName: p.shortName || p.name,
-        code: p.code,
-        variant: p.variants.length > 0 ? p.variants[0].variantName : 'Default',
-        currentStock: totalStock,
-        minimumStock: p.minStock,
-        status: totalStock <= 0 ? 'OUT_OF_STOCK' : 'LOW_STOCK',
-      });
-    }
-  });
-
-  alerts.sort((a, b) => a.currentStock - b.currentStock);
-  memoryCache.set(cacheKey, alerts, 30);
-  return alerts;
+  const result = { alerts, pagination: getPaginationMeta(total, page, limit) };
+  memoryCache.set(cacheKey, result, 30);
+  return result;
 }
 
 async function getCreditSummary(shopId) {
@@ -225,14 +203,15 @@ async function getCreditSummary(shopId) {
   if (cached) return cached;
 
   const farmerCreditService = require('../farmer-credit/farmer-credit.service');
-  const overview = await farmerCreditService.getCreditOverview(shopId);
-
-  const topFarmersList = await prisma.farmer.findMany({
-    where: { shopId, khataBalance: { gt: 0 }, isActive: true },
-    select: { id: true, name: true, phone: true, village: true, khataBalance: true, creditLimit: true },
-    orderBy: { khataBalance: 'desc' },
-    take: 5,
-  });
+  const [overview, topFarmersList] = await Promise.all([
+    farmerCreditService.getCreditOverview(shopId),
+    prisma.farmer.findMany({
+      where: { shopId, khataBalance: { gt: 0 }, isActive: true },
+      select: { id: true, name: true, phone: true, village: true, khataBalance: true, creditLimit: true },
+      orderBy: { khataBalance: 'desc' },
+      take: 5,
+    }),
+  ]);
 
   const result = {
     ...overview,

@@ -1,5 +1,6 @@
 const { prisma } = require('../../config/database');
 const { getPagination, getPaginationMeta } = require('../../utils/pagination');
+const { istDateKey } = require('../../utils/dateRange');
 
 // Priority mappings
 const PRIORITY_MAP = {
@@ -169,6 +170,27 @@ async function createNotificationFromEvent(shopId, payload) {
   }
 }
 
+/**
+ * Insert many alert notifications in one round-trip. Rows whose (shopId, dedupeKey) already exists are skipped.
+ */
+async function createAlertNotifications(shopId, alerts) {
+  if (!alerts.length) return 0;
+  const result = await prisma.notification.createMany({
+    data: alerts.map((a) => ({
+      shopId,
+      type: a.type,
+      priority: PRIORITY_MAP[a.type] || 'MEDIUM',
+      title: a.title,
+      message: a.message,
+      entityType: a.entityType,
+      entityId: a.entityId,
+      dedupeKey: a.dedupeKey || null,
+    })),
+    skipDuplicates: true,
+  });
+  return result.count;
+}
+
 // 9. Automated Stock Alerts Scanner
 async function evaluateStockAlerts(shopId, productIds = null) {
   try {
@@ -177,19 +199,31 @@ async function evaluateStockAlerts(shopId, productIds = null) {
       where.id = { in: productIds };
     }
 
-    const products = await prisma.product.findMany({
-      where,
-      include: {
-        batches: { where: { quantity: { gt: 0 } } },
-      },
-    });
+    const batchWhere = { shopId, quantity: { gt: 0 } };
+    if (where.id) batchWhere.productId = where.id;
+
+    // Stock totals are aggregated in the DB instead of loading every batch row
+    const [products, stockSums] = await Promise.all([
+      prisma.product.findMany({
+        where,
+        select: { id: true, name: true, shortName: true, minStock: true },
+      }),
+      prisma.inventoryBatch.groupBy({
+        by: ['productId'],
+        where: batchWhere,
+        _sum: { quantity: true },
+      }),
+    ]);
+
+    const stockMap = new Map(stockSums.map((s) => [s.productId, s._sum.quantity || 0]));
+    const alerts = [];
+    const clearKeys = [];
 
     for (const p of products) {
-      const totalQty = p.batches.reduce((sum, b) => sum + b.quantity, 0);
+      const totalQty = stockMap.get(p.id) || 0;
 
       if (totalQty <= 0) {
-        // Out of Stock Alert
-        await createNotificationFromEvent(shopId, {
+        alerts.push({
           type: 'OUT_OF_STOCK',
           title: 'Product Out of Stock',
           message: `${p.shortName || p.name} is currently out of stock.`,
@@ -198,8 +232,7 @@ async function evaluateStockAlerts(shopId, productIds = null) {
           dedupeKey: `OUT_OF_STOCK:${p.id}`,
         });
       } else if (totalQty <= p.minStock) {
-        // Low Stock Alert
-        await createNotificationFromEvent(shopId, {
+        alerts.push({
           type: 'LOW_STOCK',
           title: 'Low Stock Alert',
           message: `${p.shortName || p.name} is running low (Current: ${totalQty}, Min: ${p.minStock}).`,
@@ -208,15 +241,17 @@ async function evaluateStockAlerts(shopId, productIds = null) {
           dedupeKey: `LOW_STOCK:${p.id}`,
         });
       } else {
-        // Normal Stock -> Clear previous out of stock / low stock alerts for this product
-        await prisma.notification.deleteMany({
-          where: {
-            shopId,
-            dedupeKey: { in: [`LOW_STOCK:${p.id}`, `OUT_OF_STOCK:${p.id}`] },
-          },
-        });
+        // Normal stock -> clear previous out of stock / low stock alerts for this product
+        clearKeys.push(`LOW_STOCK:${p.id}`, `OUT_OF_STOCK:${p.id}`);
       }
     }
+
+    await Promise.all([
+      createAlertNotifications(shopId, alerts),
+      clearKeys.length > 0
+        ? prisma.notification.deleteMany({ where: { shopId, dedupeKey: { in: clearKeys } } })
+        : null,
+    ]);
   } catch (error) {
     console.error('Stock Alerts Evaluation Error:', error.message);
   }
@@ -231,14 +266,22 @@ async function evaluateCreditAlerts(shopId) {
         shopId,
         paymentStatus: { in: ['UNPAID', 'PARTIAL'] },
         createdAt: { lte: thirtyDaysAgo },
+        farmerId: { not: null },
       },
-      include: { farmer: { select: { id: true, name: true } } },
+      select: {
+        id: true,
+        invoiceNumber: true,
+        totalAmount: true,
+        paidAmount: true,
+        farmer: { select: { id: true, name: true } },
+      },
     });
 
+    const alerts = [];
     for (const inv of overdueInvoices) {
       const due = inv.totalAmount - inv.paidAmount;
       if (due > 0 && inv.farmer) {
-        await createNotificationFromEvent(shopId, {
+        alerts.push({
           type: 'OVERDUE_CREDIT',
           title: 'Farmer Payment Overdue',
           message: `${inv.farmer.name} has ₹${due} overdue on Invoice ${inv.invoiceNumber}.`,
@@ -248,6 +291,7 @@ async function evaluateCreditAlerts(shopId) {
         });
       }
     }
+    await createAlertNotifications(shopId, alerts);
   } catch (error) {
     console.error('Credit Alerts Evaluation Error:', error.message);
   }
@@ -258,6 +302,7 @@ async function evaluateExpiryAlerts(shopId) {
   try {
     const now = new Date();
     const thirtyDaysAhead = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+    const todayKey = istDateKey(now);
 
     const expiringBatches = await prisma.inventoryBatch.findMany({
       where: {
@@ -265,16 +310,22 @@ async function evaluateExpiryAlerts(shopId) {
         quantity: { gt: 0 },
         expiryDate: { lte: thirtyDaysAhead },
       },
-      include: { product: { select: { name: true, shortName: true } } },
+      select: {
+        id: true,
+        batchNumber: true,
+        expiryDate: true,
+        product: { select: { name: true, shortName: true } },
+      },
     });
 
+    const alerts = [];
     for (const b of expiringBatches) {
       if (!b.expiryDate) continue;
-      const isExpiringToday = b.expiryDate.toISOString().split('T')[0] === now.toISOString().split('T')[0];
+      const isExpiringToday = istDateKey(b.expiryDate) === todayKey;
       const pName = b.product ? (b.product.shortName || b.product.name) : 'Product';
 
       if (isExpiringToday) {
-        await createNotificationFromEvent(shopId, {
+        alerts.push({
           type: 'EXPIRY_TODAY',
           title: 'Batch Expiring Today',
           message: `Batch ${b.batchNumber} of ${pName} expires today! Do not sell expired stock.`,
@@ -283,16 +334,17 @@ async function evaluateExpiryAlerts(shopId) {
           dedupeKey: `EXPIRY_TODAY:${b.id}`,
         });
       } else {
-        await createNotificationFromEvent(shopId, {
+        alerts.push({
           type: 'EXPIRY_WARNING',
           title: 'Batch Expiry Warning',
-          message: `Batch ${b.batchNumber} of ${pName} expires on ${b.expiryDate.toISOString().split('T')[0]}.`,
+          message: `Batch ${b.batchNumber} of ${pName} expires on ${istDateKey(b.expiryDate)}.`,
           entityType: 'INVENTORY_BATCH',
           entityId: b.id,
           dedupeKey: `EXPIRY_WARN:${b.id}`,
         });
       }
     }
+    await createAlertNotifications(shopId, alerts);
   } catch (error) {
     console.error('Expiry Alerts Evaluation Error:', error.message);
   }

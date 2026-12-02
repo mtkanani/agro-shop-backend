@@ -1,62 +1,58 @@
 const { prisma } = require('../../config/database');
 const { getPagination, getPaginationMeta } = require('../../utils/pagination');
+const {
+  startOfDayIST, endOfDayIST, startOfMonthIST, endOfMonthIST, istMidnight, istParts, addDays, istDateKey,
+} = require('../../utils/dateRange');
+const { aggregateSoldItems, invoiceDailyTotals, aggregateBatchPurchases } = require('../../utils/salesAggregates');
+
+async function fetchProductsMap(productIds, select) {
+  if (!productIds.length) return new Map();
+  const rows = await prisma.product.findMany({ where: { id: { in: productIds } }, select: { id: true, ...select } });
+  return new Map(rows.map((p) => [p.id, p]));
+}
 
 function getDateRange(query = {}) {
   const { filter, fromDate, toDate, startDate, endDate } = query;
   const now = new Date();
 
-  const start = (queryDate) => {
-    const d = new Date(queryDate);
-    d.setHours(0, 0, 0, 0);
-    return d;
-  };
-
-  const end = (queryDate) => {
-    const d = new Date(queryDate);
-    d.setHours(23, 59, 59, 999);
-    return d;
-  };
+  // Day boundaries are computed in shop-local time (IST, UTC+05:30), not server time
+  const start = (queryDate) => startOfDayIST(queryDate);
+  const end = (queryDate) => endOfDayIST(queryDate);
 
   if (filter === 'today') {
     return { gte: start(now), lte: end(now) };
   }
 
   if (filter === 'yesterday') {
-    const y = new Date(now);
-    y.setDate(y.getDate() - 1);
+    const y = addDays(now, -1);
     return { gte: start(y), lte: end(y) };
   }
 
+  const day = istParts(now).weekday || 7; // Monday = 1 ... Sunday = 7
+
   if (filter === 'this_week' || filter === 'week') {
-    const s = new Date(now);
-    const day = s.getDay() || 7;
-    s.setDate(s.getDate() - day + 1);
+    const s = addDays(now, -(day - 1));
     return { gte: start(s), lte: end(now) };
   }
 
   if (filter === 'last_week') {
-    const s = new Date(now);
-    const day = s.getDay() || 7;
-    s.setDate(s.getDate() - day - 6);
-    const e = new Date(s);
-    e.setDate(e.getDate() + 6);
+    const s = addDays(now, -day - 6);
+    const e = addDays(s, 6);
     return { gte: start(s), lte: end(e) };
   }
 
+  const { year, month } = istParts(now);
+
   if (filter === 'this_month' || filter === 'month') {
-    const s = new Date(now.getFullYear(), now.getMonth(), 1);
-    return { gte: start(s), lte: end(now) };
+    return { gte: startOfMonthIST(year, month), lte: end(now) };
   }
 
   if (filter === 'last_month') {
-    const s = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-    const e = new Date(now.getFullYear(), now.getMonth(), 0);
-    return { gte: start(s), lte: end(e) };
+    return { gte: startOfMonthIST(year, month - 1), lte: endOfMonthIST(year, month - 1) };
   }
 
   if (filter === 'this_year' || filter === 'year') {
-    const s = new Date(now.getFullYear(), 0, 1);
-    return { gte: start(s), lte: end(now) };
+    return { gte: istMidnight(year, 0, 1), lte: end(now) };
   }
 
   const customFrom = fromDate || startDate;
@@ -170,30 +166,23 @@ async function getPurchasesReport(query = {}) {
     }),
   ]);
 
-  const allBatches = await prisma.inventoryBatch.findMany({
-    where,
-    select: { quantity: true, purchasePrice: true, supplierId: true },
-  });
-
   const purchaseReturnsWhere = { status: 'COMPLETED' };
   if (query.shopId) purchaseReturnsWhere.shopId = query.shopId;
   if (dateRange) purchaseReturnsWhere.createdAt = dateRange;
 
-  const purchaseReturnAgg = await prisma.purchaseReturn.aggregate({
-    where: purchaseReturnsWhere,
-    _sum: { returnAmount: true },
-  });
+  // Totals aggregated in the DB. Value = remaining batch quantity * purchase price (historical semantics kept).
+  const [batchAggRows, purchaseReturnAgg] = await Promise.all([
+    aggregateBatchPurchases({ shopId: query.shopId, dateRange }),
+    prisma.purchaseReturn.aggregate({
+      where: purchaseReturnsWhere,
+      _sum: { returnAmount: true },
+    }),
+  ]);
+  const batchAgg = batchAggRows[0] || { amount: 0, quantity: 0, count: 0, supplierCount: 0 };
   const purchaseReturnsAmount = purchaseReturnAgg._sum.returnAmount || 0;
 
-  let grossPurchases = 0;
-  let totalQuantityPurchased = 0;
-  const supplierIds = new Set();
-
-  allBatches.forEach((b) => {
-    grossPurchases += b.quantity * b.purchasePrice;
-    totalQuantityPurchased += b.quantity;
-    if (b.supplierId) supplierIds.add(b.supplierId);
-  });
+  const grossPurchases = batchAgg.amount;
+  const totalQuantityPurchased = batchAgg.quantity;
 
   const netPurchases = Math.max(0, grossPurchases - purchaseReturnsAmount);
 
@@ -203,8 +192,8 @@ async function getPurchasesReport(query = {}) {
       totalPurchases: grossPurchases,
       purchaseReturnsAmount,
       netPurchases,
-      totalRestocks: allBatches.length,
-      supplierCount: supplierIds.size,
+      totalRestocks: batchAgg.count,
+      supplierCount: batchAgg.supplierCount,
       totalQuantityPurchased,
     },
     batches,
@@ -219,47 +208,28 @@ async function getProfitReport(query = {}) {
   const dateRange = getDateRange(query);
   if (dateRange) where.createdAt = dateRange;
 
-  const invoices = await prisma.invoice.findMany({
-    where,
-    include: {
-      items: {
-        include: {
-          product: { select: { id: true, name: true, shortName: true, categoryId: true } },
-          batch: { select: { purchasePrice: true } },
-        },
-      },
-    },
-  });
+  const [salesAgg, productRows] = await Promise.all([
+    prisma.invoice.aggregate({ where, _sum: { totalAmount: true } }),
+    aggregateSoldItems({ shopId: query.shopId, dateRange, groupBy: 'product' }),
+  ]);
+  const productsMap = await fetchProductsMap(productRows.map((r) => r.key), { name: true, shortName: true });
 
-  let netSales = 0;
+  const netSales = salesAgg._sum.totalAmount || 0;
   let costOfGoodsSold = 0;
   const productProfitMap = {};
 
-  for (const inv of invoices) {
-    netSales += inv.totalAmount;
-    for (const item of inv.items) {
-      const unitCost = item.batch ? item.batch.purchasePrice : 0;
-      const itemCost = item.quantity * unitCost;
-      costOfGoodsSold += itemCost;
-
-      const pId = item.productId;
-      if (!productProfitMap[pId]) {
-        productProfitMap[pId] = {
-          productId: pId,
-          name: item.product ? item.product.name : 'Unknown Product',
-          shortName: item.product ? (item.product.shortName || item.product.name) : 'Unknown Product',
-          quantitySold: 0,
-          salesAmount: 0,
-          costAmount: 0,
-          grossProfit: 0,
-        };
-      }
-
-      productProfitMap[pId].quantitySold += item.quantity;
-      productProfitMap[pId].salesAmount += item.totalPrice;
-      productProfitMap[pId].costAmount += itemCost;
-      productProfitMap[pId].grossProfit += item.totalPrice - itemCost;
-    }
+  for (const r of productRows) {
+    costOfGoodsSold += r.cost;
+    const product = productsMap.get(r.key);
+    productProfitMap[r.key] = {
+      productId: r.key,
+      name: product ? product.name : 'Unknown Product',
+      shortName: product ? (product.shortName || product.name) : 'Unknown Product',
+      quantitySold: r.quantity,
+      salesAmount: r.revenue,
+      costAmount: r.cost,
+      grossProfit: r.revenue - r.cost,
+    };
   }
 
   const grossProfit = Math.max(0, netSales - costOfGoodsSold);
@@ -287,55 +257,35 @@ async function getProfitReport(query = {}) {
 
 // 4. Product Sales Report
 async function getProductSalesReport(query = {}) {
-  const where = { paymentStatus: { not: 'CANCELLED' } };
-  if (query.shopId) where.shopId = query.shopId;
   const dateRange = getDateRange(query);
-  if (dateRange) where.createdAt = dateRange;
 
-  const invoices = await prisma.invoice.findMany({
-    where,
-    include: {
-      items: {
-        include: {
-          product: { select: { id: true, name: true, shortName: true, code: true, category: { select: { name: true } } } },
-          batch: { select: { purchasePrice: true } },
-        },
-      },
-    },
+  // productId / categoryId filters are applied in the DB query
+  const rows = await aggregateSoldItems({
+    shopId: query.shopId,
+    dateRange,
+    productId: query.productId,
+    categoryId: query.categoryId,
+    groupBy: 'product',
+  });
+  const productsMap = await fetchProductsMap(rows.map((r) => r.key), {
+    name: true, shortName: true, code: true, category: { select: { name: true } },
   });
 
-  const map = {};
-  invoices.forEach((inv) => {
-    inv.items.forEach((item) => {
-      if (query.productId && item.productId !== query.productId) return;
-      if (query.categoryId && item.product && item.product.categoryId !== query.categoryId) return;
-
-      const pId = item.productId;
-      if (!map[pId]) {
-        map[pId] = {
-          productId: pId,
-          name: item.product ? item.product.name : 'Unknown Product',
-          shortName: item.product ? (item.product.shortName || item.product.name) : 'Unknown Product',
-          code: item.product ? item.product.code : 'N/A',
-          category: item.product && item.product.category ? item.product.category.name : 'Uncategorized',
-          quantitySold: 0,
-          revenue: 0,
-          discount: 0,
-          tax: 0,
-          profit: 0,
-        };
-      }
-
-      const unitCost = item.batch ? item.batch.purchasePrice : 0;
-      const itemCost = item.quantity * unitCost;
-
-      map[pId].quantitySold += item.quantity;
-      map[pId].revenue += item.totalPrice;
-      map[pId].profit += item.totalPrice - itemCost;
-    });
+  const products = rows.map((r) => {
+    const product = productsMap.get(r.key);
+    return {
+      productId: r.key,
+      name: product ? product.name : 'Unknown Product',
+      shortName: product ? (product.shortName || product.name) : 'Unknown Product',
+      code: product ? product.code : 'N/A',
+      category: product && product.category ? product.category.name : 'Uncategorized',
+      quantitySold: r.quantity,
+      revenue: r.revenue,
+      discount: 0,
+      tax: 0,
+      profit: r.revenue - r.cost,
+    };
   });
-
-  const products = Object.values(map);
 
   const sortBy = query.sortBy || 'revenue';
   if (sortBy === 'quantity') products.sort((a, b) => b.quantitySold - a.quantitySold);
@@ -350,37 +300,24 @@ async function getProductSalesReport(query = {}) {
 
 // 5. Product Purchase Report
 async function getProductPurchasesReport(query = {}) {
-  const where = {};
-  if (query.shopId) where.shopId = query.shopId;
   const dateRange = getDateRange(query);
-  if (dateRange) where.createdAt = dateRange;
 
-  const batches = await prisma.inventoryBatch.findMany({
-    where,
-    include: {
-      product: { select: { id: true, name: true, shortName: true, code: true, category: { select: { name: true } } } },
-    },
+  const rows = await aggregateBatchPurchases({ shopId: query.shopId, dateRange, groupBy: 'product' });
+  const productsMap = await fetchProductsMap(rows.map((r) => r.key), {
+    name: true, shortName: true, category: { select: { name: true } },
   });
 
-  const map = {};
-  batches.forEach((b) => {
-    const pId = b.productId;
-    if (!map[pId]) {
-      map[pId] = {
-        productId: pId,
-        name: b.product ? b.product.name : 'Unknown Product',
-        shortName: b.product ? (b.product.shortName || b.product.name) : 'Unknown Product',
-        category: b.product && b.product.category ? b.product.category.name : 'Uncategorized',
-        quantityPurchased: 0,
-        purchaseCost: 0,
-      };
-    }
-
-    map[pId].quantityPurchased += b.quantity;
-    map[pId].purchaseCost += b.quantity * b.purchasePrice;
-  });
-
-  const products = Object.values(map).sort((a, b) => b.purchaseCost - a.purchaseCost);
+  const products = rows.map((r) => {
+    const product = productsMap.get(r.key);
+    return {
+      productId: r.key,
+      name: product ? product.name : 'Unknown Product',
+      shortName: product ? (product.shortName || product.name) : 'Unknown Product',
+      category: product && product.category ? product.category.name : 'Uncategorized',
+      quantityPurchased: r.quantity,
+      purchaseCost: r.amount,
+    };
+  }).sort((a, b) => b.purchaseCost - a.purchaseCost);
 
   return {
     period: query.filter || 'all',
@@ -390,53 +327,16 @@ async function getProductPurchasesReport(query = {}) {
 
 // 6. Category Sales Report
 async function getCategorySalesReport(query = {}) {
-  const where = { paymentStatus: { not: 'CANCELLED' } };
-  if (query.shopId) where.shopId = query.shopId;
   const dateRange = getDateRange(query);
-  if (dateRange) where.createdAt = dateRange;
 
-  const invoices = await prisma.invoice.findMany({
-    where,
-    include: {
-      items: {
-        include: {
-          product: { include: { category: true } },
-          batch: { select: { purchasePrice: true } },
-        },
-      },
-    },
-  });
+  const rows = await aggregateSoldItems({ shopId: query.shopId, dateRange, groupBy: 'category' });
 
-  const map = {};
-  invoices.forEach((inv) => {
-    inv.items.forEach((item) => {
-      const catName = item.product && item.product.category ? item.product.category.name : 'Uncategorized';
-      if (!map[catName]) {
-        map[catName] = {
-          categoryName: catName,
-          productsCount: new Set(),
-          quantitySold: 0,
-          revenue: 0,
-          profit: 0,
-        };
-      }
-
-      const unitCost = item.batch ? item.batch.purchasePrice : 0;
-      const itemCost = item.quantity * unitCost;
-
-      map[catName].productsCount.add(item.productId);
-      map[catName].quantitySold += item.quantity;
-      map[catName].revenue += item.totalPrice;
-      map[catName].profit += item.totalPrice - itemCost;
-    });
-  });
-
-  const categories = Object.values(map).map((c) => ({
-    categoryName: c.categoryName,
-    productsCount: c.productsCount.size,
-    quantitySold: c.quantitySold,
-    revenue: c.revenue,
-    profit: c.profit,
+  const categories = rows.map((r) => ({
+    categoryName: r.categoryName || 'Uncategorized',
+    productsCount: r.productCount,
+    quantitySold: r.quantity,
+    revenue: r.revenue,
+    profit: r.revenue - r.cost,
   })).sort((a, b) => b.revenue - a.revenue);
 
   return {
@@ -498,47 +398,30 @@ async function getFarmerSalesReport(query = {}) {
 
 // 8. Supplier Purchase Report
 async function getSupplierPurchasesReport(query = {}) {
-  const where = { supplierId: { not: null } };
-  if (query.shopId) where.shopId = query.shopId;
   const dateRange = getDateRange(query);
-  if (dateRange) where.createdAt = dateRange;
 
-  const batches = await prisma.inventoryBatch.findMany({
-    where,
-    include: {
-      supplier: { select: { id: true, name: true, companyName: true, phone: true } },
-    },
-  });
+  const rows = await aggregateBatchPurchases({ shopId: query.shopId, dateRange, groupBy: 'supplier', supplierOnly: true });
+  const supplierIds = rows.map((r) => r.key).filter(Boolean);
+  const supplierRows = supplierIds.length
+    ? await prisma.supplier.findMany({
+        where: { id: { in: supplierIds } },
+        select: { id: true, name: true, companyName: true, phone: true },
+      })
+    : [];
+  const supplierMap = new Map(supplierRows.map((sp) => [sp.id, sp]));
 
-  const map = {};
-  batches.forEach((b) => {
-    const sId = b.supplierId;
-    if (!map[sId]) {
-      map[sId] = {
-        supplierId: sId,
-        name: b.supplier ? b.supplier.name : 'Unknown Supplier',
-        companyName: b.supplier ? b.supplier.companyName : 'N/A',
-        phone: b.supplier ? b.supplier.phone : 'N/A',
-        restocksCount: 0,
-        productsSupplied: new Set(),
-        totalPurchaseAmount: 0,
-      };
-    }
-
-    map[sId].restocksCount += 1;
-    map[sId].productsSupplied.add(b.productId);
-    map[sId].totalPurchaseAmount += b.quantity * b.purchasePrice;
-  });
-
-  const suppliers = Object.values(map).map((s) => ({
-    supplierId: s.supplierId,
-    name: s.name,
-    companyName: s.companyName,
-    phone: s.phone,
-    restocksCount: s.restocksCount,
-    productsSuppliedCount: s.productsSupplied.size,
-    totalPurchaseAmount: s.totalPurchaseAmount,
-  })).sort((a, b) => b.totalPurchaseAmount - a.totalPurchaseAmount);
+  const suppliers = rows.map((r) => {
+    const sp = supplierMap.get(r.key);
+    return {
+      supplierId: r.key,
+      name: sp ? sp.name : 'Unknown Supplier',
+      companyName: sp ? sp.companyName : 'N/A',
+      phone: sp ? sp.phone : 'N/A',
+      restocksCount: r.count,
+      productsSuppliedCount: r.productCount,
+      totalPurchaseAmount: r.amount,
+    };
+  }).sort((a, b) => b.totalPurchaseAmount - a.totalPurchaseAmount);
 
   return {
     period: query.filter || 'all',
@@ -643,163 +526,147 @@ async function getInventoryMovementReport(query = {}) {
 }
 
 // 12. Daily & Monthly Summary
-async function getDailySummary(shopId, targetDate) {
-  const date = targetDate ? new Date(targetDate) : new Date();
-  const startOfDay = new Date(date.setHours(0, 0, 0, 0));
-  const endOfDay = new Date(date.setHours(23, 59, 59, 999));
+/**
+ * One-pass period summary used by the daily / monthly endpoints. Every figure is a DB aggregate
+ * and nothing is computed twice.
+ */
+async function computePeriodSummary(shopId, range, { topProductsLimit = 0 } = {}) {
+  const invoiceWhere = { shopId, paymentStatus: { not: 'CANCELLED' }, createdAt: range };
 
-  const [salesReport, purchasesReport, profitReport, paymentsReport] = await Promise.all([
-    getSalesReport({ shopId, fromDate: startOfDay, toDate: endOfDay, limit: 1000 }),
-    getPurchasesReport({ shopId, fromDate: startOfDay, toDate: endOfDay }),
-    getProfitReport({ shopId, fromDate: startOfDay, toDate: endOfDay }),
-    getPaymentCollectionReport({ shopId, fromDate: startOfDay, toDate: endOfDay }),
+  const [salesAgg, salesReturnAgg, purchaseRows, costRows, paymentAgg, byMethod, topProductRows] = await Promise.all([
+    prisma.invoice.aggregate({
+      where: invoiceWhere,
+      _sum: { totalAmount: true, paidAmount: true },
+      _count: { id: true },
+    }),
+    prisma.salesReturn.aggregate({
+      where: { shopId, status: 'COMPLETED', createdAt: range },
+      _sum: { returnAmount: true },
+    }),
+    aggregateBatchPurchases({ shopId, dateRange: range }),
+    aggregateSoldItems({ shopId, dateRange: range }),
+    prisma.payment.aggregate({ where: { shopId, createdAt: range }, _sum: { amount: true } }),
+    // Cash / online split across ALL invoices of the period (previously capped at the first 100 invoices)
+    prisma.invoice.groupBy({ by: ['paymentMethod'], where: invoiceWhere, _sum: { paidAmount: true } }),
+    topProductsLimit > 0
+      ? aggregateSoldItems({ shopId, dateRange: range, groupBy: 'product', orderBy: 'revenue', limit: topProductsLimit })
+      : Promise.resolve([]),
   ]);
+
+  const grossNetSales = salesAgg._sum.totalAmount || 0;
+  const paidAmount = salesAgg._sum.paidAmount || 0;
+  const salesReturnsAmount = salesReturnAgg._sum.returnAmount || 0;
+  const cogs = costRows[0] ? costRows[0].cost : 0;
 
   let cashSales = 0;
   let onlineSales = 0;
-  (salesReport.invoices || []).forEach((inv) => {
-    const method = (inv.paymentMethod || '').toUpperCase();
-    const paid = inv.paidAmount || 0;
-    if (method === 'CASH') {
-      cashSales += paid;
-    } else if (['UPI', 'ONLINE', 'BANK_TRANSFER', 'CARD'].includes(method)) {
-      onlineSales += paid;
-    }
+  byMethod.forEach((g) => {
+    const method = (g.paymentMethod || '').toUpperCase();
+    const paid = g._sum.paidAmount || 0;
+    if (method === 'CASH') cashSales += paid;
+    else if (['UPI', 'ONLINE', 'BANK_TRANSFER', 'CARD'].includes(method)) onlineSales += paid;
   });
 
+  let topSellingProducts = [];
+  if (topProductRows.length) {
+    const productsMap = await fetchProductsMap(topProductRows.map((r) => r.key), { name: true });
+    topSellingProducts = topProductRows.map((r) => ({
+      productId: r.key,
+      productName: (productsMap.get(r.key) || {}).name || 'Agro Product',
+      quantitySold: r.quantity,
+      revenue: r.revenue,
+    }));
+  }
+
   return {
-    date: startOfDay.toISOString().split('T')[0],
-    billsCount: salesReport.summary.totalBills,
-    totalInvoices: salesReport.summary.totalBills,
-    sales: salesReport.summary.netSales,
-    totalSales: salesReport.summary.netSales,
-    purchases: purchasesReport.summary.totalPurchases,
-    profit: profitReport.summary.grossProfit,
-    grossProfit: profitReport.summary.grossProfit,
-    netProfit: profitReport.summary.netProfit || profitReport.summary.grossProfit,
-    paymentsCollected: paymentsReport.summary.totalCollected,
-    creditGiven: salesReport.summary.creditSales,
-    creditSales: salesReport.summary.creditSales,
+    totalBills: salesAgg._count.id || 0,
+    netSales: Math.max(0, grossNetSales - salesReturnsAmount),
+    creditSales: Math.max(0, grossNetSales - paidAmount),
+    purchases: purchaseRows[0] ? purchaseRows[0].amount : 0,
+    grossProfit: Math.max(0, grossNetSales - cogs),
+    paymentsCollected: paymentAgg._sum.amount || 0,
     cashSales,
     onlineSales,
-  };
-}
-
-async function getMonthlySummary(shopId, year, month) {
-  const now = new Date();
-  const y = year ? parseInt(year, 10) : now.getFullYear();
-  const m = month ? parseInt(month, 10) - 1 : now.getMonth();
-
-  const startOfMonth = new Date(y, m, 1, 0, 0, 0, 0);
-  const endOfMonth = new Date(y, m + 1, 0, 23, 59, 59, 999);
-
-  const [salesReport, purchasesReport, profitReport, paymentsReport, topProducts] = await Promise.all([
-    getSalesReport({ shopId, fromDate: startOfMonth, toDate: endOfMonth, limit: 1000 }),
-    getPurchasesReport({ shopId, fromDate: startOfMonth, toDate: endOfMonth }),
-    getProfitReport({ shopId, fromDate: startOfMonth, toDate: endOfMonth }),
-    getPaymentCollectionReport({ shopId, fromDate: startOfMonth, toDate: endOfMonth }),
-    getProductSalesReport({ shopId, fromDate: startOfMonth, toDate: endOfMonth, limit: 5 }),
-  ]);
-
-  const productList = Array.isArray(topProducts) ? topProducts : (topProducts?.products || []);
-  const topSellingProducts = productList.slice(0, 5).map((p) => ({
-    productId: p.productId,
-    productName: p.name || p.productName || 'Agro Product',
-    quantitySold: p.totalQuantity || p.quantitySold || 0,
-    revenue: p.totalRevenue || p.revenue || 0,
-  }));
-
-  return {
-    month: `${y}-${String(m + 1).padStart(2, '0')}`,
-    year: y,
-    sales: salesReport.summary.netSales,
-    totalSales: salesReport.summary.netSales,
-    purchases: purchasesReport.summary.totalPurchases,
-    grossProfit: profitReport.summary.grossProfit,
-    netProfit: profitReport.summary.netProfit || profitReport.summary.grossProfit,
-    billsCount: salesReport.summary.totalBills,
-    totalOrders: salesReport.summary.totalBills,
-    creditSales: salesReport.summary.creditSales,
-    totalCreditGiven: salesReport.summary.creditSales,
-    totalCreditCollected: paymentsReport?.summary?.totalCollected || 0,
     topSellingProducts,
   };
 }
 
-// 13. Trend Chart APIs
+async function getDailySummary(shopId, targetDate) {
+  const startOfDay = startOfDayIST(targetDate || new Date());
+  const endOfDay = endOfDayIST(startOfDay);
+
+  const s = await computePeriodSummary(shopId, { gte: startOfDay, lte: endOfDay });
+
+  return {
+    date: istDateKey(startOfDay),
+    billsCount: s.totalBills,
+    totalInvoices: s.totalBills,
+    sales: s.netSales,
+    totalSales: s.netSales,
+    purchases: s.purchases,
+    profit: s.grossProfit,
+    grossProfit: s.grossProfit,
+    netProfit: s.grossProfit,
+    paymentsCollected: s.paymentsCollected,
+    creditGiven: s.creditSales,
+    creditSales: s.creditSales,
+    cashSales: s.cashSales,
+    onlineSales: s.onlineSales,
+  };
+}
+
+async function getMonthlySummary(shopId, year, month) {
+  const nowParts = istParts(new Date());
+  const y = year ? parseInt(year, 10) : nowParts.year;
+  const m = month ? parseInt(month, 10) - 1 : nowParts.month;
+
+  const startOfMonth = startOfMonthIST(y, m);
+  const endOfMonth = endOfMonthIST(y, m);
+
+  const s = await computePeriodSummary(shopId, { gte: startOfMonth, lte: endOfMonth }, { topProductsLimit: 5 });
+
+  return {
+    month: `${y}-${String(m + 1).padStart(2, '0')}`,
+    year: y,
+    sales: s.netSales,
+    totalSales: s.netSales,
+    purchases: s.purchases,
+    grossProfit: s.grossProfit,
+    netProfit: s.grossProfit,
+    billsCount: s.totalBills,
+    totalOrders: s.totalBills,
+    creditSales: s.creditSales,
+    totalCreditGiven: s.creditSales,
+    totalCreditCollected: s.paymentsCollected,
+    topSellingProducts: s.topSellingProducts,
+  };
+}
+
+// 13. Trend Chart APIs (days are bucketed in IST)
 async function getSalesTrend(shopId, query = {}) {
-  const where = { paymentStatus: { not: 'CANCELLED' } };
-  if (shopId) where.shopId = shopId;
   const dateRange = getDateRange(query);
-  if (dateRange) where.createdAt = dateRange;
-
-  const invoices = await prisma.invoice.findMany({
-    where,
-    select: { totalAmount: true, createdAt: true },
-    orderBy: { createdAt: 'asc' },
-  });
-
-  const map = {};
-  invoices.forEach((inv) => {
-    const day = inv.createdAt.toISOString().split('T')[0];
-    if (!map[day]) map[day] = { date: day, salesAmount: 0, billsCount: 0 };
-    map[day].salesAmount += inv.totalAmount;
-    map[day].billsCount += 1;
-  });
-
-  return Object.values(map);
+  const rows = await invoiceDailyTotals({ shopId, dateRange });
+  return rows.map((r) => ({ date: r.date, salesAmount: r.total, billsCount: r.count }));
 }
 
 async function getPurchasesTrend(shopId, query = {}) {
-  const where = {};
-  if (shopId) where.shopId = shopId;
   const dateRange = getDateRange(query);
-  if (dateRange) where.createdAt = dateRange;
-
-  const batches = await prisma.inventoryBatch.findMany({
-    where,
-    select: { quantity: true, purchasePrice: true, createdAt: true },
-    orderBy: { createdAt: 'asc' },
-  });
-
-  const map = {};
-  batches.forEach((b) => {
-    const day = b.createdAt.toISOString().split('T')[0];
-    if (!map[day]) map[day] = { date: day, purchaseAmount: 0, restocksCount: 0 };
-    map[day].purchaseAmount += b.quantity * b.purchasePrice;
-    map[day].restocksCount += 1;
-  });
-
-  return Object.values(map);
+  const rows = await aggregateBatchPurchases({ shopId, dateRange, groupBy: 'day' });
+  return rows.map((r) => ({ date: r.key, purchaseAmount: r.amount, restocksCount: r.count }));
 }
 
 async function getProfitTrend(shopId, query = {}) {
-  const where = { paymentStatus: { not: 'CANCELLED' } };
-  if (shopId) where.shopId = shopId;
   const dateRange = getDateRange(query);
-  if (dateRange) where.createdAt = dateRange;
+  const [revenueRows, costRows] = await Promise.all([
+    invoiceDailyTotals({ shopId, dateRange }),
+    aggregateSoldItems({ shopId, dateRange, groupBy: 'day' }),
+  ]);
+  const costMap = new Map(costRows.map((r) => [r.key, r.cost]));
 
-  const invoices = await prisma.invoice.findMany({
-    where,
-    include: { items: { include: { batch: true } } },
-    orderBy: { createdAt: 'asc' },
+  return revenueRows.map((r) => {
+    const cost = costMap.get(r.date) || 0;
+    return { date: r.date, revenue: r.total, cost, profit: r.total - cost };
   });
-
-  const map = {};
-  invoices.forEach((inv) => {
-    const day = inv.createdAt.toISOString().split('T')[0];
-    if (!map[day]) map[day] = { date: day, revenue: 0, cost: 0, profit: 0 };
-
-    map[day].revenue += inv.totalAmount;
-    let invCost = 0;
-    inv.items.forEach((item) => {
-      invCost += item.quantity * (item.batch ? item.batch.purchasePrice : 0);
-    });
-    map[day].cost += invCost;
-    map[day].profit += inv.totalAmount - invCost;
-  });
-
-  return Object.values(map);
 }
 
 module.exports = {

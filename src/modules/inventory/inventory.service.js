@@ -2,6 +2,19 @@ const { prisma } = require('../../config/database');
 const { getPagination, getPaginationMeta } = require('../../utils/pagination');
 const { emitShopEvent } = require('../../config/socket');
 const { logAuditAction } = require('../../utils/auditLogger');
+const { invalidateDashboardCache } = require('../../utils/cache');
+const { STOCK_STATUSES, getStockStatusCounts, getProductIdsByStockStatus } = require('../../utils/stockLevels');
+
+const BATCH_LIST_INCLUDE = {
+  product: { select: { id: true, name: true, shortName: true, code: true, uom: true } },
+  variant: { select: { id: true, variantName: true, sku: true } },
+  supplier: { select: { id: true, name: true, phone: true } },
+};
+
+// Batch lists are always paginated; default page size 20
+function batchListPagination(query = {}) {
+  return getPagination({ page: query.page, limit: query.limit || 20 });
+}
 
 async function getInventoryMetrics(shopId) {
   if (!shopId) {
@@ -14,7 +27,7 @@ async function getInventoryMetrics(shopId) {
   const nearExpiryDate = new Date();
   nearExpiryDate.setDate(currentDate.getDate() + 30);
 
-  const [totalProducts, totalStockAgg, nearExpiryCount, expiredCount, productsWithBatches] = await Promise.all([
+  const [totalProducts, totalStockAgg, nearExpiryCount, expiredCount, stockCounts] = await Promise.all([
     prisma.product.count({ where: { shopId, isActive: true } }),
     prisma.inventoryBatch.aggregate({
       where: { shopId },
@@ -26,26 +39,12 @@ async function getInventoryMetrics(shopId) {
     prisma.inventoryBatch.count({
       where: { shopId, quantity: { gt: 0 }, expiryDate: { lt: currentDate } },
     }),
-    prisma.product.findMany({
-      where: { shopId, isActive: true },
-      select: {
-        id: true,
-        minStock: true,
-        batches: { where: { quantity: { gt: 0 } }, select: { quantity: true } },
-      },
-    }),
+    // Low / out of stock counted in the DB instead of loading every product + batch
+    getStockStatusCounts(shopId),
   ]);
 
-  let lowStockCount = 0;
-  let outOfStockCount = 0;
-  productsWithBatches.forEach((p) => {
-    const stock = p.batches.reduce((sum, b) => sum + b.quantity, 0);
-    if (stock === 0) {
-      outOfStockCount++;
-    } else if (stock <= p.minStock) {
-      lowStockCount++;
-    }
-  });
+  const lowStockCount = stockCounts.lowStock;
+  const outOfStockCount = stockCounts.outOfStock;
 
   return {
     totalProducts,
@@ -80,25 +79,39 @@ async function getInventorySummary(query = {}) {
     ];
   }
 
+  // Stock status filter is applied in the DB BEFORE pagination so pages and totals are correct
+  if (query.status && STOCK_STATUSES.includes(query.status)) {
+    const ids = await getProductIdsByStockStatus(query.shopId, query.status);
+    where.id = { in: ids };
+  }
+
   const [total, products] = await Promise.all([
     prisma.product.count({ where }),
     prisma.product.findMany({
       where,
       skip,
       take: limit,
-      include: {
+      select: {
+        id: true,
+        name: true,
+        shortName: true,
+        code: true,
+        brand: true,
+        barcode: true,
+        uom: true,
+        minStock: true,
         category: { select: { name: true } },
-        variants: { select: { id: true } },
+        _count: { select: { variants: true } },
         batches: {
           where: { quantity: { gt: 0 } },
-          orderBy: { expiryDate: 'asc' },
+          select: { quantity: true },
         },
       },
       orderBy: { name: 'asc' },
     }),
   ]);
 
-  let formatted = products.map((p) => {
+  const formatted = products.map((p) => {
     const totalStock = p.batches.reduce((sum, b) => sum + b.quantity, 0);
     let status = 'IN_STOCK';
     if (totalStock === 0) {
@@ -120,15 +133,10 @@ async function getInventorySummary(query = {}) {
       totalStock,
       status,
       isLowStock: totalStock <= p.minStock,
-      variantsCount: p.variants.length,
+      variantsCount: p._count.variants,
       batchesCount: p.batches.length,
     };
   });
-
-  // Filter by status if supplied
-  if (query.status) {
-    formatted = formatted.filter((item) => item.status === query.status);
-  }
 
   return {
     inventory: formatted,
@@ -233,7 +241,7 @@ async function getProductBatches(productId, shopId) {
 }
 
 async function getLowStockProducts(query = {}) {
-  const { inventory, pagination } = await getInventorySummary({ ...query, status: 'LOW_STOCK' });
+  const { inventory, pagination } = await getInventorySummary({ ...query, status: 'LOW_STOCK', limit: query.limit || 20 });
   return { inventory, pagination };
 }
 
@@ -251,40 +259,17 @@ async function getNearExpiryBatches(days = 30, shopId = null, query = {}) {
     where.shopId = shopId;
   }
 
-  const isPaginated = query.page !== undefined || query.limit !== undefined;
-
-  let batches;
-  let total;
-  let pagination;
-
-  if (isPaginated) {
-    const { page, limit, skip } = getPagination(query);
-    [total, batches] = await Promise.all([
-      prisma.inventoryBatch.count({ where }),
-      prisma.inventoryBatch.findMany({
-        where,
-        skip,
-        take: limit,
-        include: {
-          product: { select: { id: true, name: true, shortName: true, code: true, uom: true } },
-          variant: { select: { id: true, variantName: true, sku: true } },
-          supplier: { select: { id: true, name: true, phone: true } },
-        },
-        orderBy: { expiryDate: 'asc' },
-      }),
-    ]);
-    pagination = getPaginationMeta(total, page, limit);
-  } else {
-    batches = await prisma.inventoryBatch.findMany({
+  const { page, limit, skip } = batchListPagination(query);
+  const [total, batches] = await Promise.all([
+    prisma.inventoryBatch.count({ where }),
+    prisma.inventoryBatch.findMany({
       where,
-      include: {
-        product: { select: { id: true, name: true, shortName: true, code: true, uom: true } },
-        variant: { select: { id: true, variantName: true, sku: true } },
-        supplier: { select: { id: true, name: true, phone: true } },
-      },
+      skip,
+      take: limit,
+      include: BATCH_LIST_INCLUDE,
       orderBy: { expiryDate: 'asc' },
-    });
-  }
+    }),
+  ]);
 
   const mappedBatches = batches.map((b) => {
     const daysRemaining = Math.ceil((new Date(b.expiryDate) - currentDate) / (1000 * 60 * 60 * 24));
@@ -295,14 +280,10 @@ async function getNearExpiryBatches(days = 30, shopId = null, query = {}) {
     };
   });
 
-  if (isPaginated) {
-    return {
-      batches: mappedBatches,
-      pagination,
-    };
-  }
-
-  return mappedBatches;
+  return {
+    batches: mappedBatches,
+    pagination: getPaginationMeta(total, page, limit),
+  };
 }
 
 async function getExpiredBatches(shopId = null, query = {}) {
@@ -317,54 +298,27 @@ async function getExpiredBatches(shopId = null, query = {}) {
     where.shopId = shopId;
   }
 
-  const isPaginated = query.page !== undefined || query.limit !== undefined;
-
-  let batches;
-  let total;
-  let pagination;
-
-  if (isPaginated) {
-    const { page, limit, skip } = getPagination(query);
-    [total, batches] = await Promise.all([
-      prisma.inventoryBatch.count({ where }),
-      prisma.inventoryBatch.findMany({
-        where,
-        skip,
-        take: limit,
-        include: {
-          product: { select: { id: true, name: true, shortName: true, code: true, uom: true } },
-          variant: { select: { id: true, variantName: true, sku: true } },
-          supplier: { select: { id: true, name: true, phone: true } },
-        },
-        orderBy: { expiryDate: 'asc' },
-      }),
-    ]);
-    pagination = getPaginationMeta(total, page, limit);
-  } else {
-    batches = await prisma.inventoryBatch.findMany({
+  const { page, limit, skip } = batchListPagination(query);
+  const [total, batches] = await Promise.all([
+    prisma.inventoryBatch.count({ where }),
+    prisma.inventoryBatch.findMany({
       where,
-      include: {
-        product: { select: { id: true, name: true, shortName: true, code: true, uom: true } },
-        variant: { select: { id: true, variantName: true, sku: true } },
-        supplier: { select: { id: true, name: true, phone: true } },
-      },
+      skip,
+      take: limit,
+      include: BATCH_LIST_INCLUDE,
       orderBy: { expiryDate: 'asc' },
-    });
-  }
+    }),
+  ]);
 
   const mappedBatches = batches.map((b) => ({
     ...b,
     status: 'EXPIRED',
   }));
 
-  if (isPaginated) {
-    return {
-      batches: mappedBatches,
-      pagination,
-    };
-  }
-
-  return mappedBatches;
+  return {
+    batches: mappedBatches,
+    pagination: getPaginationMeta(total, page, limit),
+  };
 }
 
 async function stockIn(data) {
@@ -442,6 +396,7 @@ async function stockIn(data) {
     return { batch, transaction };
   });
 
+  invalidateDashboardCache(shopId);
   emitShopEvent(shopId, 'inventory.stockIn', result);
   logAuditAction({
     userId: createdById || null,
@@ -475,20 +430,31 @@ async function stockAdjustment(data) {
     change = -change;
   }
 
-  const newQuantity = batch.quantity + change;
-
-  // Negative Stock Guard
-  if (newQuantity < 0) {
-    const error = new Error(`Insufficient stock for adjustment. Current stock is ${batch.quantity}, attempt to remove ${Math.abs(change)}.`);
+  const insufficientStockError = (current) => {
+    const error = new Error(`Insufficient stock for adjustment. Current stock is ${current}, attempt to remove ${Math.abs(change)}.`);
     error.statusCode = 400;
-    throw error;
+    return error;
+  };
+
+  // Fast-path negative stock guard (re-checked atomically inside the transaction)
+  if (batch.quantity + change < 0) {
+    throw insufficientStockError(batch.quantity);
   }
 
   const result = await prisma.$transaction(async (tx) => {
-    const updatedBatch = await tx.inventoryBatch.update({
-      where: { id: batch.id },
-      data: { quantity: newQuantity },
+    // Atomic relative update: never overwrite with a value computed from a stale read
+    const guard = change < 0 ? { quantity: { gte: -change } } : {};
+    const updated = await tx.inventoryBatch.updateMany({
+      where: { id: batch.id, ...guard },
+      data: { quantity: { increment: change } },
     });
+    if (updated.count === 0) {
+      const current = await tx.inventoryBatch.findUnique({ where: { id: batch.id }, select: { quantity: true } });
+      throw insufficientStockError(current ? current.quantity : 0);
+    }
+    const updatedBatch = await tx.inventoryBatch.findUnique({ where: { id: batch.id } });
+    const newQuantity = updatedBatch.quantity;
+    const previousQuantity = newQuantity - change;
 
     const transactionType = change < 0 ? (reason.toLowerCase().includes('damage') ? 'DAMAGE' : 'ADJUSTMENT') : 'ADJUSTMENT';
 
@@ -504,8 +470,10 @@ async function stockAdjustment(data) {
       },
     });
 
-    return { batch: updatedBatch, transaction, previousQuantity: batch.quantity, newQuantity };
+    return { batch: updatedBatch, transaction, previousQuantity, newQuantity };
   });
+
+  invalidateDashboardCache(shopId);
 
   emitShopEvent(shopId, 'inventory.stockAdjusted', result);
   logAuditAction({
@@ -514,7 +482,7 @@ async function stockAdjustment(data) {
     action: 'STOCK_ADJUSTED',
     module: 'INVENTORY',
     recordId: batch.id,
-    oldValue: { quantity: batch.quantity },
+    oldValue: { quantity: result.previousQuantity },
     newValue: { quantity: result.newQuantity, reason, change },
   });
 
@@ -631,8 +599,9 @@ async function addBatch(data) {
   return res.batch;
 }
 
-async function getExpiringBatches(days = 30, shopId) {
-  return getNearExpiryBatches(days, shopId);
+async function getExpiringBatches(days = 30, shopId, query = {}) {
+  const { batches } = await getNearExpiryBatches(days, shopId, query);
+  return batches;
 }
 
 async function adjustBatchStock(batchId, shopId, { quantity, reason }, createdById) {

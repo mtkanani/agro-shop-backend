@@ -1,5 +1,5 @@
 const dashboardService = require('./dashboard.service');
-const { successResponse } = require('../../utils/response');
+const { successResponse, paginatedResponse } = require('../../utils/response');
 
 async function handleGetDashboardSummary(req, res, next) {
   try {
@@ -34,8 +34,8 @@ async function handleGetTopProducts(req, res, next) {
 async function handleGetLowStockProducts(req, res, next) {
   try {
     const shopId = req.user.role === 'SUPER_ADMIN' ? (req.query.shopId || req.user.shopId) : req.user.shopId;
-    const lowStockAlerts = await dashboardService.getLowStockProducts(shopId);
-    return successResponse(res, lowStockAlerts, 'Inventory low stock alert products retrieved');
+    const { alerts, pagination } = await dashboardService.getLowStockProducts(shopId, req.query);
+    return paginatedResponse(res, alerts, pagination, 'Inventory low stock alert products retrieved');
   } catch (error) {
     next(error);
   }
