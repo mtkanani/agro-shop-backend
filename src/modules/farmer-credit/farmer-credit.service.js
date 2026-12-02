@@ -4,6 +4,20 @@ const { emitShopEvent } = require('../../config/socket');
 const { logAuditAction } = require('../../utils/auditLogger');
 const emailService = require('../../services/email.service');
 const whatsappService = require('../../services/whatsapp.service');
+const { invalidateDashboardCache } = require('../../utils/cache');
+const { startOfDayIST, endOfDayIST } = require('../../utils/dateRange');
+
+/** Run a transaction, retrying a couple of times when a generated document number collides (P2002). */
+async function withNumberRetry(run, attempts = 3) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await run();
+    } catch (error) {
+      if (error && error.code === 'P2002' && attempt < attempts) continue;
+      throw error;
+    }
+  }
+}
 
 async function generatePaymentNumber(shopId, tx = null) {
   const db = tx || prisma;
@@ -35,9 +49,9 @@ async function getCreditOverview(shopId) {
     throw err;
   }
 
-  const today = new Date();
-  const startOfDay = new Date(today.setHours(0, 0, 0, 0));
-  const endOfDay = new Date(today.setHours(23, 59, 59, 999));
+  // "Today" in shop-local time (IST)
+  const startOfDay = startOfDayIST(new Date());
+  const endOfDay = endOfDayIST(startOfDay);
   const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
 
   const [outstandingAgg, farmersWithDueCount, overdueAgg, paymentsTodayAgg, invoicesTodayAgg] = await Promise.all([
@@ -368,9 +382,9 @@ async function recordFarmerPayment(userId, shopId, data) {
     throw err;
   }
 
-  const paymentNumber = await generatePaymentNumber(shopId);
+  const result = await withNumberRetry(() => prisma.$transaction(async (tx) => {
+    const paymentNumber = await generatePaymentNumber(shopId, tx);
 
-  const result = await prisma.$transaction(async (tx) => {
     // 1. Create Payment Record
     const payment = await tx.payment.create({
       data: {
@@ -407,12 +421,16 @@ async function recordFarmerPayment(userId, shopId, data) {
       const invDue = Math.max(0, inv.totalAmount - inv.paidAmount);
       if (invDue > 0) {
         const allocate = Math.min(remainingToAllocate, invDue);
-        const newPaid = inv.paidAmount + allocate;
-        const newStatus = newPaid >= inv.totalAmount ? 'PAID' : 'PARTIAL';
 
+        // Atomic increment, then derive status from the updated row
+        const updatedInv = await tx.invoice.update({
+          where: { id: inv.id },
+          data: { paidAmount: { increment: allocate } },
+          select: { paidAmount: true, totalAmount: true },
+        });
         await tx.invoice.update({
           where: { id: inv.id },
-          data: { paidAmount: newPaid, paymentStatus: newStatus },
+          data: { paymentStatus: updatedInv.paidAmount >= updatedInv.totalAmount ? 'PAID' : 'PARTIAL' },
         });
 
         await tx.paymentAllocation.create({
@@ -427,11 +445,19 @@ async function recordFarmerPayment(userId, shopId, data) {
       }
     }
 
-    // 3. Decrement Farmer Khata Balance
-    const newKhataBalance = farmer.khataBalance - data.amount;
-    await tx.farmer.update({
+    // 3. Decrement Farmer Khata Balance atomically (guarded: a concurrent payment cannot overdraw it)
+    const decremented = await tx.farmer.updateMany({
+      where: { id: farmer.id, khataBalance: { gte: data.amount } },
+      data: { khataBalance: { decrement: data.amount } },
+    });
+    if (decremented.count === 0) {
+      const err = new Error(`Payment amount (₹${data.amount}) exceeds farmer outstanding balance`);
+      err.statusCode = 400;
+      throw err;
+    }
+    const { khataBalance: newKhataBalance } = await tx.farmer.findUnique({
       where: { id: farmer.id },
-      data: { khataBalance: newKhataBalance },
+      select: { khataBalance: true },
     });
 
     // 4. Record KhataTransaction (CREDIT)
@@ -450,12 +476,14 @@ async function recordFarmerPayment(userId, shopId, data) {
 
     return {
       payment,
-      previousDue: farmer.khataBalance,
+      previousDue: newKhataBalance + data.amount,
       paidAmount: data.amount,
       remainingDue: newKhataBalance,
       khataTransaction: khataTx,
     };
-  });
+  }));
+
+  invalidateDashboardCache(shopId);
 
   const notificationService = require('../notifications/notification.service');
   notificationService.createNotificationFromEvent(shopId, {
@@ -475,7 +503,7 @@ async function recordFarmerPayment(userId, shopId, data) {
     action: 'PAYMENT_RECORD',
     module: 'FARMER_CREDIT',
     recordId: result.payment.id,
-    newValue: { paymentNumber, amount: data.amount, remainingDue: result.remainingDue },
+    newValue: { paymentNumber: result.payment.paymentNumber, amount: data.amount, remainingDue: result.remainingDue },
   });
 
   return result;
@@ -512,9 +540,20 @@ async function settleInvoiceDue(invoiceId, shopId, userId, data = {}) {
     throw err;
   }
 
-  const paymentNumber = await generatePaymentNumber(shopId);
+  const result = await withNumberRetry(() => prisma.$transaction(async (tx) => {
+    // Claim the settlement atomically so a concurrent settle/payment cannot double-settle
+    const claimed = await tx.invoice.updateMany({
+      where: { id: invoice.id, paidAmount: invoice.paidAmount, paymentStatus: { not: 'CANCELLED' } },
+      data: { paidAmount: invoice.totalAmount, paymentStatus: 'PAID' },
+    });
+    if (claimed.count === 0) {
+      const err = new Error('Invoice was updated concurrently, please refresh and retry');
+      err.statusCode = 409;
+      throw err;
+    }
 
-  const result = await prisma.$transaction(async (tx) => {
+    const paymentNumber = await generatePaymentNumber(shopId, tx);
+
     // 1. Create Payment
     const payment = await tx.payment.create({
       data: {
@@ -529,14 +568,8 @@ async function settleInvoiceDue(invoiceId, shopId, userId, data = {}) {
       },
     });
 
-    // 2. Mark Invoice status = PAID
-    const updatedInvoice = await tx.invoice.update({
-      where: { id: invoice.id },
-      data: {
-        paidAmount: invoice.totalAmount,
-        paymentStatus: 'PAID',
-      },
-    });
+    // 2. Invoice already marked PAID by the claim above
+    const updatedInvoice = await tx.invoice.findUnique({ where: { id: invoice.id } });
 
     await tx.paymentAllocation.create({
       data: {
@@ -549,11 +582,12 @@ async function settleInvoiceDue(invoiceId, shopId, userId, data = {}) {
     // 3. Decrement Farmer Khata Balance if linked to a farmer
     let updatedKhataBalance = 0;
     if (invoice.farmerId && invoice.farmer) {
-      updatedKhataBalance = Math.max(0, invoice.farmer.khataBalance - remainingDue);
-      await tx.farmer.update({
-        where: { id: invoice.farmerId },
-        data: { khataBalance: updatedKhataBalance },
-      });
+      // Atomic clamped decrement (never below 0); balance read from the updated row
+      const rows = await tx.$queryRaw`
+        UPDATE farmers SET "khataBalance" = GREATEST(0, "khataBalance" - ${remainingDue}), "updatedAt" = NOW()
+        WHERE id = ${invoice.farmerId}
+        RETURNING "khataBalance"`;
+      updatedKhataBalance = rows.length ? Number(rows[0].khataBalance) : 0;
 
       await tx.khataTransaction.create({
         data: {
@@ -575,7 +609,9 @@ async function settleInvoiceDue(invoiceId, shopId, userId, data = {}) {
       settledAmount: remainingDue,
       farmerKhataBalance: updatedKhataBalance,
     };
-  });
+  }));
+
+  invalidateDashboardCache(shopId);
 
   emitShopEvent(shopId, 'invoice.settled', result.invoice);
   emitShopEvent(shopId, 'khata.updated', { farmerId: invoice.farmerId });
@@ -877,8 +913,8 @@ async function getFarmerBillsSummary(farmerId, shopId) {
     summaries.ALL.totalPaid += inv.paidAmount;
     summaries.ALL.totalDue += due;
 
-    // Pending: unpaid or partial or has due
-    if (['UNPAID', 'PARTIAL'].includes(inv.paymentStatus) || due > 0) {
+    // Pending: unpaid or partial or has due (cancelled bills are never pending)
+    if (inv.paymentStatus !== 'CANCELLED' && (['UNPAID', 'PARTIAL'].includes(inv.paymentStatus) || due > 0)) {
       summaries.PENDING.count += 1;
       summaries.PENDING.totalAmount += inv.totalAmount;
       summaries.PENDING.totalPaid += inv.paidAmount;

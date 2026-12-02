@@ -1,5 +1,12 @@
 const { prisma } = require('../../config/database');
 const { getPagination, getPaginationMeta } = require('../../utils/pagination');
+const { invalidateDashboardCache } = require('../../utils/cache');
+
+// Lazy require avoids a load-order cycle with the notifications module
+function createNotificationFromEvent(shopId, payload) {
+  const notificationService = require('../notifications/notification.service');
+  return notificationService.createNotificationFromEvent(shopId, payload);
+}
 
 async function generateSalesReturnNumber(shopId, tx) {
   const db = tx || prisma;
@@ -90,7 +97,7 @@ async function createSalesReturn(shopId, userId, data) {
     });
   }
 
-  return await prisma.$transaction(async (tx) => {
+  const result = await prisma.$transaction(async (tx) => {
     const returnNumber = await generateSalesReturnNumber(shopId, tx);
 
     const salesReturn = await tx.salesReturn.create({
@@ -115,39 +122,30 @@ async function createSalesReturn(shopId, userId, data) {
       },
     });
 
-    // Process Stock IN for GOOD condition items
+    // Process Stock IN for GOOD condition items: one increment per batch + one createMany for the log
+    const restockPerBatch = new Map();
     for (const prepared of preparedItems) {
       if (prepared.condition === 'GOOD' && prepared.batchId) {
-        await tx.inventoryBatch.update({
-          where: { id: prepared.batchId },
-          data: { quantity: { increment: prepared.quantity } },
-        });
-
-        await tx.stockTransaction.create({
-          data: {
-            shopId,
-            productId: prepared.productId,
-            batchId: prepared.batchId,
-            userId,
-            type: 'RETURN',
-            quantity: prepared.quantity,
-            reason: `Sales Return ${returnNumber} (${prepared.condition})`,
-          },
-        });
-      } else {
-        await tx.stockTransaction.create({
-          data: {
-            shopId,
-            productId: prepared.productId,
-            batchId: prepared.batchId,
-            userId,
-            type: 'RETURN_DAMAGED',
-            quantity: prepared.quantity,
-            reason: `Sales Return ${returnNumber} (${prepared.condition})`,
-          },
-        });
+        restockPerBatch.set(prepared.batchId, (restockPerBatch.get(prepared.batchId) || 0) + prepared.quantity);
       }
     }
+    for (const [batchId, qty] of restockPerBatch) {
+      await tx.inventoryBatch.update({
+        where: { id: batchId },
+        data: { quantity: { increment: qty } },
+      });
+    }
+    await tx.stockTransaction.createMany({
+      data: preparedItems.map((prepared) => ({
+        shopId,
+        productId: prepared.productId,
+        batchId: prepared.batchId,
+        userId,
+        type: prepared.condition === 'GOOD' && prepared.batchId ? 'RETURN' : 'RETURN_DAMAGED',
+        quantity: prepared.quantity,
+        reason: `Sales Return ${returnNumber} (${prepared.condition})`,
+      })),
+    });
 
     // Financial Reversal & Khata Ledger Adjustment
     if (invoice.farmerId) {
@@ -159,13 +157,9 @@ async function createSalesReturn(shopId, userId, data) {
       }
 
       if (dueReduction > 0) {
-        await tx.farmer.update({
+        const updatedFarmer = await tx.farmer.update({
           where: { id: invoice.farmerId },
           data: { khataBalance: { decrement: dueReduction } },
-        });
-
-        const updatedFarmer = await tx.farmer.findUnique({
-          where: { id: invoice.farmerId },
           select: { khataBalance: true },
         });
 
@@ -220,6 +214,7 @@ async function createSalesReturn(shopId, userId, data) {
     return salesReturn;
   });
 
+  invalidateDashboardCache(shopId);
   createNotificationFromEvent(shopId, {
     type: 'SALES_RETURN_CREATED',
     title: 'Sales Return Created',
@@ -393,11 +388,15 @@ async function createPurchaseReturn(shopId, userId, data) {
   let totalReturnAmount = 0;
   let resolvedSupplierId = supplierId || null;
 
+  // Prefetch all referenced batches in one query instead of one query per item
+  const batchRows = await prisma.inventoryBatch.findMany({
+    where: { id: { in: [...new Set(items.map((i) => i.batchId))] }, shopId },
+  });
+  const batchById = new Map(batchRows.map((b) => [b.id, b]));
+  const requestedPerBatch = new Map();
+
   for (const item of items) {
-    const batch = await prisma.inventoryBatch.findFirst({
-      where: { id: item.batchId, shopId },
-      include: { product: true, supplier: true },
-    });
+    const batch = batchById.get(item.batchId);
 
     if (!batch) {
       const err = new Error(`Inventory batch ${item.batchId} not found in this shop`);
@@ -405,13 +404,15 @@ async function createPurchaseReturn(shopId, userId, data) {
       throw err;
     }
 
-    if (item.quantity > batch.quantity) {
+    const alreadyRequested = requestedPerBatch.get(batch.id) || 0;
+    if (alreadyRequested + item.quantity > batch.quantity) {
       const err = new Error(
-        `Cannot return more stock than remaining batch quantity. Batch quantity: ${batch.quantity}, Attempted: ${item.quantity}`
+        `Cannot return more stock than remaining batch quantity. Batch quantity: ${batch.quantity - alreadyRequested}, Attempted: ${item.quantity}`
       );
       err.statusCode = 400;
       throw err;
     }
+    requestedPerBatch.set(batch.id, alreadyRequested + item.quantity);
 
     if (!resolvedSupplierId && batch.supplierId) {
       resolvedSupplierId = batch.supplierId;
@@ -430,7 +431,7 @@ async function createPurchaseReturn(shopId, userId, data) {
     });
   }
 
-  return await prisma.$transaction(async (tx) => {
+  const result = await prisma.$transaction(async (tx) => {
     const returnNumber = await generatePurchaseReturnNumber(shopId, tx);
 
     const purchaseReturn = await tx.purchaseReturn.create({
@@ -454,35 +455,35 @@ async function createPurchaseReturn(shopId, userId, data) {
       },
     });
 
-    // Execute Stock OUT from Inventory Batch
-    for (const prepared of preparedItems) {
-      await tx.inventoryBatch.update({
-        where: { id: prepared.batchId },
-        data: { quantity: { decrement: prepared.quantity } },
+    // Execute Stock OUT from Inventory Batch (guarded so stock can never go negative)
+    for (const [batchId, qty] of requestedPerBatch) {
+      const updated = await tx.inventoryBatch.updateMany({
+        where: { id: batchId, quantity: { gte: qty } },
+        data: { quantity: { decrement: qty } },
       });
-
-      await tx.stockTransaction.create({
-        data: {
-          shopId,
-          productId: prepared.productId,
-          batchId: prepared.batchId,
-          userId,
-          type: 'PURCHASE_RETURN',
-          quantity: -prepared.quantity,
-          reason: `Purchase Return ${returnNumber}`,
-        },
-      });
+      if (updated.count === 0) {
+        const err = new Error('Cannot return more stock than remaining batch quantity (stock changed, please retry)');
+        err.statusCode = 400;
+        throw err;
+      }
     }
+    await tx.stockTransaction.createMany({
+      data: preparedItems.map((prepared) => ({
+        shopId,
+        productId: prepared.productId,
+        batchId: prepared.batchId,
+        userId,
+        type: 'PURCHASE_RETURN',
+        quantity: -prepared.quantity,
+        reason: `Purchase Return ${returnNumber}`,
+      })),
+    });
 
     // Supplier Khata & Financial Adjustment
     if (resolvedSupplierId) {
-      await tx.supplier.update({
+      const updatedSupplier = await tx.supplier.update({
         where: { id: resolvedSupplierId },
         data: { khataBalance: { decrement: totalReturnAmount } },
-      });
-
-      const updatedSupplier = await tx.supplier.findUnique({
-        where: { id: resolvedSupplierId },
         select: { khataBalance: true },
       });
 
@@ -512,6 +513,7 @@ async function createPurchaseReturn(shopId, userId, data) {
     return purchaseReturn;
   });
 
+  invalidateDashboardCache(shopId);
   createNotificationFromEvent(shopId, {
     type: 'PURCHASE_RETURN_CREATED',
     title: 'Purchase Return Created',

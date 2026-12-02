@@ -2,6 +2,7 @@ const { prisma } = require('../../config/database');
 const { getPagination, getPaginationMeta } = require('../../utils/pagination');
 const { emitShopEvent } = require('../../config/socket');
 const { logAuditAction } = require('../../utils/auditLogger');
+const { invalidateDashboardCache } = require('../../utils/cache');
 
 async function createRestock(data) {
   const { shopId, supplierId, restockDate, notes, items, userId } = data;
@@ -49,38 +50,54 @@ async function createRestock(data) {
   const totalAmount = items.reduce((sum, item) => sum + item.quantity * item.purchasePrice, 0);
 
   // 5. Atomic Stock Intake Transaction
+  // Resolve batch numbers up front so existing batches can be prefetched in one query
+  const batchSuffix = Date.now().toString().slice(-4);
+  const resolvedItems = items.map((item) => {
+    const targetProduct = productMap.get(item.productId);
+    return {
+      ...item,
+      targetProduct,
+      batchNumber: item.batchNumber
+        ? item.batchNumber.trim()
+        : `${restockNumber}-${targetProduct.code}-${batchSuffix}`,
+    };
+  });
+  const batchKey = (productId, batchNumber) => `${productId}|${batchNumber}`;
+
   const result = await prisma.$transaction(async (tx) => {
     const createdBatches = [];
-    const createdTransactions = [];
     const productNames = [];
 
-    for (const item of items) {
-      const targetProduct = productMap.get(item.productId);
-      productNames.push(targetProduct.shortName || targetProduct.name);
-
-      // Find variant or use default
-      let targetVariantId = item.variantId;
-      if (!targetVariantId) {
-        const firstVariant = await tx.productVariant.findFirst({
-          where: { productId: item.productId },
-        });
-        if (firstVariant) {
-          targetVariantId = firstVariant.id;
-        }
-      }
-
-      const generatedBatchNum = item.batchNumber
-        ? item.batchNumber.trim()
-        : `${restockNumber}-${targetProduct.code}-${Date.now().toString().slice(-4)}`;
-
-      // Check existing batch or create new
-      let batch = await tx.inventoryBatch.findFirst({
+    // Prefetch (instead of per-item queries): default variants and existing batches
+    const needVariantFor = [...new Set(resolvedItems.filter((i) => !i.variantId).map((i) => i.productId))];
+    const [variants, existingBatches] = await Promise.all([
+      needVariantFor.length
+        ? tx.productVariant.findMany({
+            where: { productId: { in: needVariantFor } },
+            select: { id: true, productId: true },
+            orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+          })
+        : Promise.resolve([]),
+      tx.inventoryBatch.findMany({
         where: {
           shopId,
-          productId: item.productId,
-          batchNumber: generatedBatchNum,
+          OR: resolvedItems.map((i) => ({ productId: i.productId, batchNumber: i.batchNumber })),
         },
-      });
+      }),
+    ]);
+    const firstVariantByProduct = new Map();
+    variants.forEach((v) => {
+      if (!firstVariantByProduct.has(v.productId)) firstVariantByProduct.set(v.productId, v.id);
+    });
+    const batchMap = new Map(existingBatches.map((b) => [batchKey(b.productId, b.batchNumber), b]));
+
+    for (const item of resolvedItems) {
+      const targetProduct = item.targetProduct;
+      productNames.push(targetProduct.shortName || targetProduct.name);
+
+      const targetVariantId = item.variantId || firstVariantByProduct.get(item.productId);
+      const key = batchKey(item.productId, item.batchNumber);
+      let batch = batchMap.get(key);
 
       if (batch) {
         batch = await tx.inventoryBatch.update({
@@ -100,7 +117,7 @@ async function createRestock(data) {
             productId: item.productId,
             variantId: targetVariantId,
             supplierId: supplier.id,
-            batchNumber: generatedBatchNum,
+            batchNumber: item.batchNumber,
             quantity: item.quantity,
             purchasePrice: item.purchasePrice,
             sellingPrice: item.sellingPrice || 0,
@@ -110,23 +127,22 @@ async function createRestock(data) {
           },
         });
       }
-
+      batchMap.set(key, batch);
       createdBatches.push(batch);
-
-      // Log StockTransaction
-      const stockTx = await tx.stockTransaction.create({
-        data: {
-          shopId,
-          productId: item.productId,
-          batchId: batch.id,
-          type: 'RESTOCK',
-          quantity: item.quantity,
-          reason: `Restock ${restockNumber} from ${supplier.name}`,
-          userId: userId || null,
-        },
-      });
-      createdTransactions.push(stockTx);
     }
+
+    // Log all StockTransactions in one statement
+    await tx.stockTransaction.createMany({
+      data: resolvedItems.map((item, idx) => ({
+        shopId,
+        productId: item.productId,
+        batchId: createdBatches[idx].id,
+        type: 'RESTOCK',
+        quantity: item.quantity,
+        reason: `Restock ${restockNumber} from ${supplier.name}`,
+        userId: userId || null,
+      })),
+    });
 
     // Update Supplier suppliedProducts string summary if needed
     const existingSupplied = supplier.suppliedProducts ? supplier.suppliedProducts.split(',').map((s) => s.trim()) : [];
@@ -152,6 +168,7 @@ async function createRestock(data) {
     };
   });
 
+  invalidateDashboardCache(shopId);
   emitShopEvent(shopId, 'restock.created', result);
   logAuditAction({
     userId: userId || null,
@@ -171,7 +188,7 @@ async function createRestock(data) {
     entityId: result.supplier.id,
   });
 
-  notificationService.evaluateStockAlerts(shopId);
+  notificationService.evaluateStockAlerts(shopId, [...new Set(productIds)]);
 
   return result;
 }
