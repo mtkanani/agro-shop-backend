@@ -1091,6 +1091,7 @@ async function sendFarmerBills(shopId, userId, farmerId, data) {
 }
 
 module.exports = {
+  generatePaymentNumber,
   getCreditOverview,
   getFarmerCreditList,
   getOverdueInvoices,

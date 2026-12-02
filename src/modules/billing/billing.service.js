@@ -1,17 +1,23 @@
-const { memoryCache } = require('../../utils/cache');
+const { invalidateDashboardCache } = require('../../utils/cache');
 const { prisma } = require('../../config/database');
 const { getPagination, getPaginationMeta } = require('../../utils/pagination');
 const { emitShopEvent } = require('../../config/socket');
 const { logAuditAction } = require('../../utils/auditLogger');
+const { istParts, startOfDayIST, endOfDayIST, istDateKey } = require('../../utils/dateRange');
 
-async function generateInvoiceNumber(shopId) {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, '0');
-  const monthPrefix = `INV-${year}${month}`;
+const MAX_NUMBER_COLLISION_RETRIES = 3;
+
+function isUniqueConstraintError(error) {
+  return Boolean(error && error.code === 'P2002');
+}
+
+async function generateInvoiceNumber(shopId, tx = null) {
+  const db = tx || prisma;
+  const { year, month } = istParts(new Date());
+  const monthPrefix = `INV-${year}${String(month + 1).padStart(2, '0')}`;
 
   // Find latest invoice matching current month prefix in this shop in O(log N)
-  const latestInvoice = await prisma.invoice.findFirst({
+  const latestInvoice = await db.invoice.findFirst({
     where: {
       shopId,
       invoiceNumber: {
@@ -112,6 +118,8 @@ async function createInvoice(userId, data) {
 
   const processedItems = [];
   let subTotal = 0;
+  // Total quantity requested per batch across ALL lines (two lines can draw from the same batch)
+  const requestedPerBatch = new Map();
 
   for (const item of data.items) {
     let targetProductId = item.productId;
@@ -154,12 +162,14 @@ async function createInvoice(userId, data) {
       targetBatch = product.batches[0]; // Active batch expiring soonest (FEFO)
     }
 
-    if (!targetBatch || targetBatch.quantity < item.quantity) {
-      const available = targetBatch ? targetBatch.quantity : 0;
+    const alreadyRequested = targetBatch ? (requestedPerBatch.get(targetBatch.id) || 0) : 0;
+    if (!targetBatch || targetBatch.quantity < alreadyRequested + item.quantity) {
+      const available = targetBatch ? Math.max(0, targetBatch.quantity - alreadyRequested) : 0;
       const err = new Error(`Insufficient stock for product '${product.shortName || product.name}' (Batch: ${targetBatch ? targetBatch.batchNumber : 'N/A'}). Available: ${available}, Requested: ${item.quantity}`);
       err.statusCode = 400;
       throw err;
     }
+    requestedPerBatch.set(targetBatch.id, alreadyRequested + item.quantity);
 
     const itemDiscount = item.discount || 0;
     const itemSubtotal = Math.max(0, item.quantity * unitPrice - itemDiscount);
@@ -222,34 +232,43 @@ async function createInvoice(userId, data) {
     paymentStatus = 'UNPAID';
   }
 
-  // 5. Generate Custom Invoice Number: INV-YYYYMMDDDD
-  const invoiceNumber = await generateInvoiceNumber(shopId);
+  const { generatePaymentNumber } = require('../farmer-credit/farmer-credit.service');
+  const batchLabel = new Map(processedItems.filter((p) => p.batchId).map((p) => [p.batchId, p]));
 
-  // 6. Execute Atomic Database Transaction
-  const result = await prisma.$transaction(async (tx) => {
-    // A. Deduct stock quantities from InventoryBatch & record STOCK_OUT in parallel
-    await Promise.all(
-      processedItems
-        .filter((p) => p.batchId)
-        .map(async (pItem) => {
-          await tx.inventoryBatch.update({
-            where: { id: pItem.batchId },
-            data: { quantity: { decrement: pItem.quantity } },
-          });
+  // 5 + 6. Atomic transaction. Invoice / payment numbers are generated INSIDE the transaction and the
+  // whole transaction is retried if a concurrent bill grabbed the same number (unique violation P2002).
+  const runBillingTransaction = () => prisma.$transaction(async (tx) => {
+    const invoiceNumber = await generateInvoiceNumber(shopId, tx);
 
-          await tx.stockTransaction.create({
-            data: {
-              shopId,
-              productId: pItem.productId,
-              batchId: pItem.batchId,
-              type: 'SALE',
-              quantity: -pItem.quantity,
-              reason: `Sales Invoice #${invoiceNumber}`,
-              userId,
-            },
-          });
-        })
-    );
+    // A. Deduct stock with a guarded conditional update so concurrent bills can never oversell
+    for (const [batchId, qty] of requestedPerBatch) {
+      const updated = await tx.inventoryBatch.updateMany({
+        where: { id: batchId, quantity: { gte: qty } },
+        data: { quantity: { decrement: qty } },
+      });
+      if (updated.count === 0) {
+        const current = await tx.inventoryBatch.findUnique({ where: { id: batchId }, select: { quantity: true } });
+        const info = batchLabel.get(batchId) || {};
+        const err = new Error(`Insufficient stock for product '${info.shortName || info.productName || 'Unknown'}' (Batch: ${info.batchNumber || 'N/A'}). Available: ${current ? current.quantity : 0}, Requested: ${qty}`);
+        err.statusCode = 400;
+        throw err;
+      }
+    }
+
+    const saleRows = processedItems
+      .filter((p) => p.batchId)
+      .map((pItem) => ({
+        shopId,
+        productId: pItem.productId,
+        batchId: pItem.batchId,
+        type: 'SALE',
+        quantity: -pItem.quantity,
+        reason: `Sales Invoice #${invoiceNumber}`,
+        userId,
+      }));
+    if (saleRows.length > 0) {
+      await tx.stockTransaction.createMany({ data: saleRows });
+    }
 
     // B. Create Invoice record
     const invoice = await tx.invoice.create({
@@ -289,12 +308,11 @@ async function createInvoice(userId, data) {
     // C. Create Payment Record if paidAmount > 0
     let paymentRecord = null;
     if (paidAmount > 0) {
-      const pCount = await tx.payment.count({ where: { shopId } });
-      const pYear = new Date().getFullYear();
+      const paymentNumber = await generatePaymentNumber(shopId, tx);
       paymentRecord = await tx.payment.create({
         data: {
           shopId,
-          paymentNumber: `PAY-${pYear}-${String(pCount + 1).padStart(5, '0')}`,
+          paymentNumber,
           farmerId: farmer ? farmer.id : null,
           invoiceId: invoice.id,
           amount: paidAmount,
@@ -308,11 +326,13 @@ async function createInvoice(userId, data) {
     // D. Update Farmer Khata & record DEBIT Transaction if credit/due balance remains
     let updatedKhataBalance = farmer ? farmer.khataBalance : 0;
     if (remainingDue > 0 && farmer) {
-      updatedKhataBalance = (farmer.khataBalance || 0) + remainingDue;
-      await tx.farmer.update({
+      // Atomic increment; balanceAfter is read from the updated row, not computed from a stale read
+      const updatedFarmer = await tx.farmer.update({
         where: { id: farmer.id },
         data: { khataBalance: { increment: remainingDue } },
+        select: { khataBalance: true },
       });
+      updatedKhataBalance = updatedFarmer.khataBalance;
 
       await tx.khataTransaction.create({
         data: {
@@ -343,11 +363,21 @@ async function createInvoice(userId, data) {
     timeout: 30000,
   });
 
+  let result;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      result = await runBillingTransaction();
+      break;
+    } catch (error) {
+      if (isUniqueConstraintError(error) && attempt < MAX_NUMBER_COLLISION_RETRIES) continue;
+      throw error;
+    }
+  }
+  const invoiceNumber = result.invoice.invoiceNumber;
+
   emitShopEvent(shopId, 'bill.created', result.invoice);
   // Instantly invalidate cached dashboard summaries for this shop
-  if (memoryCache && typeof memoryCache.invalidatePattern === 'function') {
-    memoryCache.invalidatePattern(shopId);
-  }
+  invalidateDashboardCache(shopId);
   emitShopEvent(shopId, 'stock.updated', { shopId });
   if (remainingDue > 0 && farmer) {
     emitShopEvent(shopId, 'khata.updated', { farmerId: farmer.id });
@@ -381,20 +411,9 @@ async function getAllInvoices(query = {}) {
     where.farmerId = query.farmerId;
   }
 
-  if (query.paymentStatus === 'PENDING' || query.paymentStatus === 'UNPAID') {
-    where.AND = where.AND || [];
-    where.AND.push({
-      OR: [
-        { paymentStatus: { in: ['UNPAID', 'PARTIAL'] } },
-        { paymentMethod: { in: ['KHATA', 'CREDIT', 'PAY_LATER'] } },
-      ],
-    });
-  } else if (query.paymentStatus === 'PAID') {
-    where.AND = where.AND || [];
-    where.AND.push({
-      paymentStatus: 'PAID',
-      paymentMethod: { notIn: ['KHATA', 'CREDIT'] },
-    });
+  // Filter on the actual settlement status only (a fully paid KHATA bill is PAID, not pending)
+  if (query.paymentStatus === 'PENDING') {
+    where.paymentStatus = { in: ['UNPAID', 'PARTIAL'] };
   } else if (query.paymentStatus) {
     where.paymentStatus = query.paymentStatus;
   }
@@ -431,11 +450,28 @@ async function getAllInvoices(query = {}) {
       where,
       skip,
       take: limit,
+      // Only the columns list consumers use (mobile list rows, detail modal and PDF use items.product name/qty/price)
       include: {
-        farmer: { select: { id: true, name: true, phone: true } },
+        farmer: { select: { id: true, name: true, phone: true, village: true } },
         user: { select: { id: true, fullName: true } },
-        items: { include: { product: { select: { id: true, name: true, shortName: true, code: true } } } },
-        payments: true,
+        items: {
+          select: {
+            id: true,
+            invoiceId: true,
+            productId: true,
+            batchId: true,
+            quantity: true,
+            unitPrice: true,
+            taxRate: true,
+            taxAmount: true,
+            totalPrice: true,
+            createdAt: true,
+            product: { select: { id: true, name: true, shortName: true, code: true, uom: true } },
+          },
+        },
+        payments: {
+          select: { id: true, paymentNumber: true, amount: true, method: true, txnRef: true, createdAt: true },
+        },
       },
       orderBy: { createdAt: 'desc' },
     }),
@@ -560,39 +596,52 @@ async function cancelInvoice(invoiceId, shopId, userId, reason = 'Customer Cance
   }
 
   const result = await prisma.$transaction(async (tx) => {
-    // 1. Stock Reversal: Return stock to inventory batches & log STOCK_IN transaction
-    for (const item of invoice.items) {
-      if (item.batchId) {
-        await tx.inventoryBatch.update({
-          where: { id: item.batchId },
-          data: { quantity: { increment: item.quantity } },
-        });
-
-        await tx.stockTransaction.create({
-          data: {
-            shopId: invoice.shopId,
-            productId: item.productId,
-            batchId: item.batchId,
-            type: 'STOCK_IN',
-            quantity: item.quantity,
-            reason: `Reversal for Cancelled Invoice #${invoice.invoiceNumber}`,
-            userId,
-          },
-        });
-      }
+    // 0. Claim the cancellation atomically so two concurrent cancels cannot both reverse stock / khata
+    const claimed = await tx.invoice.updateMany({
+      where: { id: invoice.id, paymentStatus: { not: 'CANCELLED' } },
+      data: { paymentStatus: 'CANCELLED' },
+    });
+    if (claimed.count === 0) {
+      const err = new Error('Invoice is already cancelled');
+      err.statusCode = 400;
+      throw err;
     }
 
-    // 2. Khata Reversal: If credit amount was added to farmer, credit back
+    // 1. Stock Reversal: one increment per batch + a single createMany for the STOCK_IN log
+    const qtyPerBatch = new Map();
+    for (const item of invoice.items) {
+      if (item.batchId) qtyPerBatch.set(item.batchId, (qtyPerBatch.get(item.batchId) || 0) + item.quantity);
+    }
+    for (const [batchId, qty] of qtyPerBatch) {
+      await tx.inventoryBatch.update({
+        where: { id: batchId },
+        data: { quantity: { increment: qty } },
+      });
+    }
+    const reversalRows = invoice.items
+      .filter((item) => item.batchId)
+      .map((item) => ({
+        shopId: invoice.shopId,
+        productId: item.productId,
+        batchId: item.batchId,
+        type: 'STOCK_IN',
+        quantity: item.quantity,
+        reason: `Reversal for Cancelled Invoice #${invoice.invoiceNumber}`,
+        userId,
+      }));
+    if (reversalRows.length > 0) {
+      await tx.stockTransaction.createMany({ data: reversalRows });
+    }
+
+    // 2. Khata Reversal: atomic clamped decrement (never below 0), balanceAfter read from the updated row
     const remainingDue = Math.max(0, invoice.totalAmount - invoice.paidAmount);
     if (remainingDue > 0 && invoice.farmerId) {
-      const farmer = await tx.farmer.findUnique({ where: { id: invoice.farmerId } });
-      if (farmer) {
-        const newKhataBalance = Math.max(0, farmer.khataBalance - remainingDue);
-        await tx.farmer.update({
-          where: { id: invoice.farmerId },
-          data: { khataBalance: newKhataBalance },
-        });
-
+      const rows = await tx.$queryRaw`
+        UPDATE farmers SET "khataBalance" = GREATEST(0, "khataBalance" - ${remainingDue}), "updatedAt" = NOW()
+        WHERE id = ${invoice.farmerId}
+        RETURNING "khataBalance"`;
+      if (rows.length > 0) {
+        const newKhataBalance = Number(rows[0].khataBalance);
         await tx.khataTransaction.create({
           data: {
             shopId: invoice.shopId,
@@ -627,6 +676,7 @@ async function cancelInvoice(invoiceId, shopId, userId, reason = 'Customer Cance
     timeout: 30000,
   });
 
+  invalidateDashboardCache(result.shopId);
   emitShopEvent(result.shopId, 'bill.cancelled', result);
   emitShopEvent(result.shopId, 'stock.updated', { shopId: result.shopId });
   if (result.farmerId) {
@@ -653,35 +703,34 @@ async function getBillingSummary(shopId, query = {}) {
     throw err;
   }
 
-  const currentDate = query.date ? new Date(query.date) : new Date();
-  const startOfDay = new Date(currentDate.setHours(0, 0, 0, 0));
-  const endOfDay = new Date(currentDate.setHours(23, 59, 59, 999));
+  const startOfDay = startOfDayIST(query.date || new Date());
+  const endOfDay = endOfDayIST(startOfDay);
 
-  const invoices = await prisma.invoice.findMany({
-    where: {
-      shopId,
-      createdAt: { gte: startOfDay, lte: endOfDay },
-      paymentStatus: { not: 'CANCELLED' },
-    },
-  });
+  const where = {
+    shopId,
+    createdAt: { gte: startOfDay, lte: endOfDay },
+    paymentStatus: { not: 'CANCELLED' },
+  };
 
-  let totalSales = 0;
+  const [totals, byMethod] = await Promise.all([
+    prisma.invoice.aggregate({ where, _sum: { totalAmount: true, paidAmount: true }, _count: { id: true } }),
+    prisma.invoice.groupBy({ by: ['paymentMethod'], where, _sum: { paidAmount: true } }),
+  ]);
+
   let cashSales = 0;
   let upiSales = 0;
-  let creditSales = 0;
-
-  invoices.forEach((inv) => {
-    totalSales += inv.totalAmount;
-    if (inv.paymentMethod === 'CASH') cashSales += inv.paidAmount;
-    else if (inv.paymentMethod === 'UPI') upiSales += inv.paidAmount;
-
-    const due = Math.max(0, inv.totalAmount - inv.paidAmount);
-    creditSales += due;
+  byMethod.forEach((g) => {
+    if (g.paymentMethod === 'CASH') cashSales += g._sum.paidAmount || 0;
+    else if (g.paymentMethod === 'UPI') upiSales += g._sum.paidAmount || 0;
   });
 
+  const totalSales = totals._sum.totalAmount || 0;
+  // Each invoice has paidAmount <= totalAmount, so the per-invoice due sum equals total - paid
+  const creditSales = Math.max(0, totalSales - (totals._sum.paidAmount || 0));
+
   return {
-    date: startOfDay.toISOString().split('T')[0],
-    totalBills: invoices.length,
+    date: istDateKey(startOfDay),
+    totalBills: totals._count.id || 0,
     totalSales,
     cashSales,
     upiSales,
