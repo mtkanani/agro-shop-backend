@@ -132,6 +132,49 @@ async function verifyRegistrationOTP(data) {
   const pending = await prisma.pendingRegistration.findFirst({ where });
 
   if (!pending) {
+    // If pending registration is not found, check if user was already created
+    // (e.g. from an earlier simultaneous verify call or fast duplicate tap)
+    if (identifier) {
+      const existingUser = await prisma.user.findFirst({
+        where: {
+          OR: [{ email: identifier }, { mobile: identifier }],
+        },
+        include: { shop: true },
+      });
+
+      if (existingUser) {
+        const tokens = generateAuthTokens(existingUser);
+        const permissions = getRolePermissions(existingUser.role);
+        return {
+          success: true,
+          message: 'Account is already verified and active',
+          data: {
+            user: {
+              id: existingUser.id,
+              name: existingUser.fullName,
+              fullName: existingUser.fullName,
+              email: existingUser.email,
+              mobile: existingUser.mobile,
+              role: existingUser.role,
+              status: existingUser.status,
+              shopId: existingUser.shopId,
+            },
+            shop: {
+              id: existingUser.shop?.id,
+              name: existingUser.shop?.shopName,
+              shopName: existingUser.shop?.shopName,
+              code: existingUser.shop?.code,
+              status: existingUser.shop?.status,
+            },
+            permissions,
+            accessToken: tokens.accessToken,
+            refreshToken: tokens.refreshToken,
+            tokens,
+          },
+        };
+      }
+    }
+
     const error = new Error('Registration record not found or expired. Please start registration again.');
     error.statusCode = 404;
     throw error;
@@ -189,22 +232,29 @@ async function verifyRegistrationOTP(data) {
     });
 
     const tokens = generateAuthTokens(user);
+    const permissions = getRolePermissions(user.role);
 
     return {
       user: {
         id: user.id,
+        name: user.fullName,
         fullName: user.fullName,
         email: user.email,
         mobile: user.mobile,
         role: user.role,
+        status: user.status,
         shopId: user.shopId,
       },
       shop: {
         id: shop.id,
+        name: shop.shopName,
         shopName: shop.shopName,
         code: shop.code,
         status: shop.status,
       },
+      permissions,
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
       tokens,
     };
   });
@@ -578,13 +628,23 @@ async function getProfile(userId) {
   const permissions = getRolePermissions(user.role);
 
   return {
+    id: user.id,
+    fullName: user.fullName,
+    name: user.fullName,
+    email: user.email,
+    mobile: user.mobile,
+    role: user.role,
+    status: user.status,
+    shopId: user.shopId,
     user: {
       id: user.id,
+      name: user.fullName,
       fullName: user.fullName,
       email: user.email,
       mobile: user.mobile,
       role: user.role,
       status: user.status,
+      shopId: user.shopId,
     },
     shop: user.shop,
     role: user.role,

@@ -648,19 +648,40 @@ async function getDailySummary(shopId, targetDate) {
   const startOfDay = new Date(date.setHours(0, 0, 0, 0));
   const endOfDay = new Date(date.setHours(23, 59, 59, 999));
 
-  const salesReport = await getSalesReport({ shopId, fromDate: startOfDay, toDate: endOfDay });
-  const purchasesReport = await getPurchasesReport({ shopId, fromDate: startOfDay, toDate: endOfDay });
-  const profitReport = await getProfitReport({ shopId, fromDate: startOfDay, toDate: endOfDay });
-  const paymentsReport = await getPaymentCollectionReport({ shopId, fromDate: startOfDay, toDate: endOfDay });
+  const [salesReport, purchasesReport, profitReport, paymentsReport] = await Promise.all([
+    getSalesReport({ shopId, fromDate: startOfDay, toDate: endOfDay, limit: 1000 }),
+    getPurchasesReport({ shopId, fromDate: startOfDay, toDate: endOfDay }),
+    getProfitReport({ shopId, fromDate: startOfDay, toDate: endOfDay }),
+    getPaymentCollectionReport({ shopId, fromDate: startOfDay, toDate: endOfDay }),
+  ]);
+
+  let cashSales = 0;
+  let onlineSales = 0;
+  (salesReport.invoices || []).forEach((inv) => {
+    const method = (inv.paymentMethod || '').toUpperCase();
+    const paid = inv.paidAmount || 0;
+    if (method === 'CASH') {
+      cashSales += paid;
+    } else if (['UPI', 'ONLINE', 'BANK_TRANSFER', 'CARD'].includes(method)) {
+      onlineSales += paid;
+    }
+  });
 
   return {
     date: startOfDay.toISOString().split('T')[0],
     billsCount: salesReport.summary.totalBills,
+    totalInvoices: salesReport.summary.totalBills,
     sales: salesReport.summary.netSales,
+    totalSales: salesReport.summary.netSales,
     purchases: purchasesReport.summary.totalPurchases,
     profit: profitReport.summary.grossProfit,
+    grossProfit: profitReport.summary.grossProfit,
+    netProfit: profitReport.summary.netProfit || profitReport.summary.grossProfit,
     paymentsCollected: paymentsReport.summary.totalCollected,
     creditGiven: salesReport.summary.creditSales,
+    creditSales: salesReport.summary.creditSales,
+    cashSales,
+    onlineSales,
   };
 }
 
@@ -672,17 +693,36 @@ async function getMonthlySummary(shopId, year, month) {
   const startOfMonth = new Date(y, m, 1, 0, 0, 0, 0);
   const endOfMonth = new Date(y, m + 1, 0, 23, 59, 59, 999);
 
-  const salesReport = await getSalesReport({ shopId, fromDate: startOfMonth, toDate: endOfMonth });
-  const purchasesReport = await getPurchasesReport({ shopId, fromDate: startOfMonth, toDate: endOfMonth });
-  const profitReport = await getProfitReport({ shopId, fromDate: startOfMonth, toDate: endOfMonth });
+  const [salesReport, purchasesReport, profitReport, paymentsReport, topProducts] = await Promise.all([
+    getSalesReport({ shopId, fromDate: startOfMonth, toDate: endOfMonth, limit: 1000 }),
+    getPurchasesReport({ shopId, fromDate: startOfMonth, toDate: endOfMonth }),
+    getProfitReport({ shopId, fromDate: startOfMonth, toDate: endOfMonth }),
+    getPaymentCollectionReport({ shopId, fromDate: startOfMonth, toDate: endOfMonth }),
+    getProductSalesReport({ shopId, fromDate: startOfMonth, toDate: endOfMonth, limit: 5 }),
+  ]);
+
+  const productList = Array.isArray(topProducts) ? topProducts : (topProducts?.products || []);
+  const topSellingProducts = productList.slice(0, 5).map((p) => ({
+    productId: p.productId,
+    productName: p.name || p.productName || 'Agro Product',
+    quantitySold: p.totalQuantity || p.quantitySold || 0,
+    revenue: p.totalRevenue || p.revenue || 0,
+  }));
 
   return {
     month: `${y}-${String(m + 1).padStart(2, '0')}`,
+    year: y,
     sales: salesReport.summary.netSales,
+    totalSales: salesReport.summary.netSales,
     purchases: purchasesReport.summary.totalPurchases,
     grossProfit: profitReport.summary.grossProfit,
+    netProfit: profitReport.summary.netProfit || profitReport.summary.grossProfit,
     billsCount: salesReport.summary.totalBills,
+    totalOrders: salesReport.summary.totalBills,
     creditSales: salesReport.summary.creditSales,
+    totalCreditGiven: salesReport.summary.creditSales,
+    totalCreditCollected: paymentsReport?.summary?.totalCollected || 0,
+    topSellingProducts,
   };
 }
 

@@ -55,6 +55,13 @@ async function createCategory(data) {
 }
 
 async function getAllCategories(query = {}) {
+  if (query.shopId) {
+    const count = await prisma.category.count({ where: { shopId: query.shopId } });
+    if (count === 0) {
+      await seedDefaultCategories(query.shopId);
+    }
+  }
+
   const where = {};
 
   if (query.shopId) {

@@ -84,15 +84,18 @@ app.get('/', (req, res) => {
 });
 
 // Health Check Endpoint
-app.get('/health', (req, res) => {
+const healthCheckHandler = (req, res) => {
   return successResponse(res, { status: 'UP', uptime: process.uptime() }, 'Agro Shop Backend API is running healthy');
-});
+};
+app.get('/health', healthCheckHandler);
+
 
 // Swagger API Documentation
 app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerSpec));
 
 // API v1 Routes Mount
 const apiV1Router = express.Router();
+apiV1Router.get('/health', healthCheckHandler);
 
 const returnRoutes = require('./modules/returns/returns.routes');
 const notificationRoutes = require('./modules/notifications/notification.routes');

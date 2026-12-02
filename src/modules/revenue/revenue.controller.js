@@ -18,6 +18,9 @@ async function handleGetRevenueSummary(req, res, next) {
       return errorResponse(res, 'Shop ID is required', 400);
     }
 
+    if (!req.query.timeframe && req.query.period) {
+      req.query.timeframe = req.query.period.toUpperCase();
+    }
     const summary = await revenueService.getRevenueSummary(shopId, req.query);
     return successResponse(res, summary, 'Revenue & Profit summary calculated successfully');
   } catch (error) {

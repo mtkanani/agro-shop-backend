@@ -381,7 +381,21 @@ async function getAllInvoices(query = {}) {
     where.farmerId = query.farmerId;
   }
 
-  if (query.paymentStatus) {
+  if (query.paymentStatus === 'PENDING' || query.paymentStatus === 'UNPAID') {
+    where.AND = where.AND || [];
+    where.AND.push({
+      OR: [
+        { paymentStatus: { in: ['UNPAID', 'PARTIAL'] } },
+        { paymentMethod: { in: ['KHATA', 'CREDIT', 'PAY_LATER'] } },
+      ],
+    });
+  } else if (query.paymentStatus === 'PAID') {
+    where.AND = where.AND || [];
+    where.AND.push({
+      paymentStatus: 'PAID',
+      paymentMethod: { notIn: ['KHATA', 'CREDIT'] },
+    });
+  } else if (query.paymentStatus) {
     where.paymentStatus = query.paymentStatus;
   }
 
@@ -391,11 +405,14 @@ async function getAllInvoices(query = {}) {
 
   if (query.search) {
     const search = query.search.trim();
-    where.OR = [
-      { invoiceNumber: { contains: search, mode: 'insensitive' } },
-      { farmer: { name: { contains: search, mode: 'insensitive' } } },
-      { farmer: { phone: { contains: search, mode: 'insensitive' } } },
-    ];
+    where.AND = where.AND || [];
+    where.AND.push({
+      OR: [
+        { invoiceNumber: { contains: search, mode: 'insensitive' } },
+        { farmer: { name: { contains: search, mode: 'insensitive' } } },
+        { farmer: { phone: { contains: search, mode: 'insensitive' } } },
+      ],
+    });
   }
 
   if (query.fromDate || query.toDate) {

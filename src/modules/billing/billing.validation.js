@@ -36,7 +36,7 @@ const createInvoiceSchema = Joi.object({
 const billingQuerySchema = Joi.object({
   search: Joi.string().optional().allow('', null).trim(),
   farmerId: Joi.string().optional().allow('', null),
-  paymentStatus: Joi.string().valid('PAID', 'PARTIAL', 'UNPAID', 'CANCELLED').optional().allow('', null),
+  paymentStatus: Joi.string().valid('PAID', 'PARTIAL', 'UNPAID', 'CANCELLED', 'PENDING').optional().allow('', null),
   paymentMethod: Joi.string().optional().allow('', null),
   fromDate: Joi.date().optional().allow('', null),
   toDate: Joi.date().optional().allow('', null),
