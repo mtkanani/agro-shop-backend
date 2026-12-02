@@ -142,20 +142,28 @@ async function getAllProducts(query) {
       where,
       skip,
       take: limit,
+      // List rows only need summary relations; per-variant batch lists were a duplicate of `batches`
       include: {
-        category: true,
-        productType: true,
+        category: { select: { id: true, name: true, description: true } },
+        productType: { select: { id: true, name: true, shortName: true } },
         variants: {
           where: { isActive: true },
-          include: {
-            batches: {
-              where: { quantity: { gt: 0 } },
-            },
-          },
         },
         batches: {
           where: { quantity: { gt: 0 } },
           orderBy: { expiryDate: 'asc' },
+          select: {
+            id: true,
+            batchNumber: true,
+            variantId: true,
+            supplierId: true,
+            quantity: true,
+            purchasePrice: true,
+            mrp: true,
+            sellingPrice: true,
+            mfgDate: true,
+            expiryDate: true,
+          },
         },
       },
       orderBy: { name: 'asc' },

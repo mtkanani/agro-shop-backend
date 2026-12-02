@@ -64,8 +64,8 @@ async function handleGetSupplierTransactions(req, res, next) {
 async function handleGetSupplierProducts(req, res, next) {
   try {
     const shopId = req.user.role === 'SUPER_ADMIN' ? null : req.user.shopId;
-    const result = await supplierService.getSupplierProducts(req.params.id, shopId);
-    return successResponse(res, result, 'Supplier supplied products catalog fetched');
+    const result = await supplierService.getSupplierProducts(req.params.id, shopId, req.query);
+    return paginatedResponse(res, result, result.pagination, 'Supplier supplied products catalog fetched');
   } catch (error) {
     next(error);
   }

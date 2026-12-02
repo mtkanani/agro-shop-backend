@@ -40,18 +40,19 @@ async function getAllFarmers(query) {
   }
 
   if (query.village) {
-    where.village = { contains: query.village };
+    where.village = { contains: query.village, mode: 'insensitive' };
   }
 
   if (query.hasKhataDues === 'true') {
     where.khataBalance = { gt: 0 };
   }
 
-  if (query.search) {
+  if (query.search && String(query.search).trim()) {
+    const search = String(query.search).trim();
     where.OR = [
-      { name: { contains: query.search } },
-      { phone: { contains: query.search } },
-      { village: { contains: query.search } },
+      { name: { contains: search, mode: 'insensitive' } },
+      { phone: { contains: search } },
+      { village: { contains: search, mode: 'insensitive' } },
     ];
   }
 

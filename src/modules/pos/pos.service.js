@@ -102,22 +102,26 @@ async function scanProductByCode(shopId, rawCode) {
 
 /**
  * 2. Counter Catalogue Generation with Keyset / Cursor Pagination
- * Time Complexity: O(log N) index seek via Primary Key cursor (id > cursor)
+ *
+ * Ordered by product name (then id). The cursor format is unchanged: it is the id of the last item
+ * of the previous page; the server resolves that id to its (name, id) key and seeks past it, so
+ * cursor paging stays gap/duplicate free. `page` + `limit` offset paging is also supported.
  */
 async function getCatalogue(shopId, query = {}) {
   const limit = Math.min(100, Math.max(1, parseInt(query.limit || '18', 10)));
   const now = new Date();
 
-  const where = { shopId, isActive: true };
+  const baseWhere = { shopId, isActive: true };
 
   if (query.categoryId) {
-    where.categoryId = query.categoryId;
+    baseWhere.categoryId = query.categoryId;
   }
 
-  if (query.search && query.search.trim()) {
-    const term = query.search.trim();
-    where.OR = [
+  if (query.search && String(query.search).trim()) {
+    const term = String(query.search).trim();
+    baseWhere.OR = [
       { name: { contains: term, mode: 'insensitive' } },
+      { shortName: { contains: term, mode: 'insensitive' } },
       { code: { contains: term, mode: 'insensitive' } },
       { barcode: { contains: term, mode: 'insensitive' } },
       { brand: { contains: term, mode: 'insensitive' } },
@@ -126,12 +130,27 @@ async function getCatalogue(shopId, query = {}) {
 
   // Keyset (Cursor-Based) Pagination vs Offset Fallback
   let skip = 0;
+  let pageNum = null;
   const take = limit + 1; // 1 extra to check hasNextPage
+  const where = { ...baseWhere };
 
-  if (query.cursor && query.cursor.trim()) {
-    where.id = { gt: query.cursor.trim() }; // O(log N) B-Tree seek directly on Primary Key
+  if (query.cursor && String(query.cursor).trim()) {
+    const cursorId = String(query.cursor).trim();
+    const cursorRow = await prisma.product.findFirst({ where: { id: cursorId, shopId }, select: { id: true, name: true } });
+    if (cursorRow) {
+      where.AND = [
+        {
+          OR: [
+            { name: { gt: cursorRow.name } },
+            { name: cursorRow.name, id: { gt: cursorRow.id } },
+          ],
+        },
+      ];
+    } else {
+      where.id = { gt: cursorId }; // unknown / deleted cursor product: best-effort fallback
+    }
   } else if (query.page) {
-    const pageNum = Math.max(1, parseInt(query.page, 10));
+    pageNum = Math.max(1, parseInt(query.page, 10) || 1);
     skip = (pageNum - 1) * limit;
   }
 
@@ -140,7 +159,7 @@ async function getCatalogue(shopId, query = {}) {
       where,
       take,
       skip,
-      orderBy: { id: 'asc' },
+      orderBy: [{ name: 'asc' }, { id: 'asc' }],
       select: {
         id: true,
         name: true,
@@ -167,18 +186,28 @@ async function getCatalogue(shopId, query = {}) {
         },
       },
     }),
-    prisma.product.count({
-      where: {
-        shopId,
-        isActive: true,
-        ...(query.categoryId ? { categoryId: query.categoryId } : {}),
-      },
-    }),
+    // Total respects category AND search filters (it previously ignored search)
+    prisma.product.count({ where: baseWhere }),
   ]);
 
   const hasNextPage = products.length > limit;
   const items = hasNextPage ? products.slice(0, limit) : products;
   const nextCursor = hasNextPage && items.length > 0 ? items[items.length - 1].id : null;
+
+  // Sellable stock per product = sum of non-expired, non-empty batch quantities (one grouped query)
+  const stockRows = items.length
+    ? await prisma.inventoryBatch.groupBy({
+        by: ['productId'],
+        where: {
+          productId: { in: items.map((p) => p.id) },
+          shopId,
+          quantity: { gt: 0 },
+          expiryDate: { gt: now },
+        },
+        _sum: { quantity: true },
+      })
+    : [];
+  const stockMap = new Map(stockRows.map((r) => [r.productId, r._sum.quantity || 0]));
 
   const formattedCatalogue = items.map((p) => {
     const activeBatch = p.batches && p.batches.length > 0 ? p.batches[0] : null;
@@ -197,9 +226,11 @@ async function getCatalogue(shopId, query = {}) {
       mrp: activeBatch ? activeBatch.mrp : 0,
       activeBatchNumber: activeBatch ? activeBatch.batchNumber : null,
       inStock: Boolean(activeBatch && activeBatch.quantity > 0),
+      availableStock: stockMap.get(p.id) || 0,
     };
   });
 
+  const totalPages = Math.ceil(totalCount / limit);
   return {
     catalogue: formattedCatalogue,
     pagination: {
@@ -207,6 +238,10 @@ async function getCatalogue(shopId, query = {}) {
       limit,
       hasNextPage,
       nextCursor,
+      // Offset-style fields (meaningful when `page` is used)
+      totalItems: totalCount,
+      totalPages,
+      ...(pageNum ? { page: pageNum, currentPage: pageNum, hasPrevPage: pageNum > 1 } : {}),
     },
   };
 }

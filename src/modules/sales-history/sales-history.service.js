@@ -135,6 +135,16 @@ function buildInvoiceWhere(shopId, query = {}) {
   return where;
 }
 
+const INVOICE_SORT_FIELDS = ['createdAt', 'invoiceNumber', 'totalAmount', 'paidAmount', 'subTotal', 'discount', 'paymentStatus', 'paymentMethod', 'updatedAt'];
+const ITEM_SORT_FIELDS = ['createdAt', 'quantity', 'unitPrice', 'totalPrice', 'updatedAt'];
+
+/** Whitelisted sort: unknown fields fall back to createdAt, order to desc */
+function resolveSort(query, allowed) {
+  const sortBy = allowed.includes(query.sortBy) ? query.sortBy : 'createdAt';
+  const sortOrder = String(query.sortOrder || 'desc').toLowerCase() === 'asc' ? 'asc' : 'desc';
+  return { sortBy, sortOrder };
+}
+
 /**
  * 1. Filtered Invoices History with Indexed Pagination and Relations
  */
@@ -142,10 +152,10 @@ async function getSalesHistory(shopId, query = {}) {
   const { page, limit, skip } = getPagination(query);
   const where = buildInvoiceWhere(shopId, query);
 
-  const sortBy = query.sortBy || 'createdAt';
-  const sortOrder = (query.sortOrder || 'desc').toLowerCase();
+  const { sortBy, sortOrder } = resolveSort(query, INVOICE_SORT_FIELDS);
 
-  const [invoices, totalRecords] = await prisma.$transaction([
+  // Independent reads: run in parallel (a $transaction would serialize them on one connection)
+  const [invoices, totalRecords] = await Promise.all([
     prisma.invoice.findMany({
       where,
       skip,
@@ -392,10 +402,9 @@ async function getItemizedSalesHistory(shopId, query = {}) {
     ];
   }
 
-  const sortBy = query.sortBy || 'createdAt';
-  const sortOrder = (query.sortOrder || 'desc').toLowerCase();
+  const { sortBy, sortOrder } = resolveSort(query, ITEM_SORT_FIELDS);
 
-  const [items, totalRecords] = await prisma.$transaction([
+  const [items, totalRecords] = await Promise.all([
     prisma.invoiceItem.findMany({
       where: itemWhere,
       skip,

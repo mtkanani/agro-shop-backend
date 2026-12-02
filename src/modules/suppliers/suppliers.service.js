@@ -209,7 +209,7 @@ async function getSupplierTransactions(id, shopId, query = {}) {
   };
 }
 
-async function getSupplierProducts(id, shopId) {
+async function getSupplierProducts(id, shopId, query = {}) {
   const supplier = await findSupplierOrThrow(id, shopId, {
     id: true,
     name: true,
@@ -217,29 +217,50 @@ async function getSupplierProducts(id, shopId) {
     phone: true,
     suppliedProducts: true,
   });
-  const batches = await prisma.inventoryBatch.findMany({
-    where: { supplierId: supplier.id },
-    include: {
-      product: { select: { id: true, name: true, shortName: true, code: true, uom: true } },
-      variant: { select: { id: true, variantName: true, sku: true, sellingPrice: true } },
-    },
-    orderBy: { createdAt: 'desc' },
-  });
 
-  // Extract unique products
-  const productMap = new Map();
-  batches.forEach((b) => {
-    if (b.product && !productMap.has(b.productId)) {
-      productMap.set(b.productId, {
-        productId: b.productId,
-        name: b.product.name,
-        shortName: b.product.shortName || b.product.name,
-        code: b.product.code,
-        lastPurchasePrice: b.purchasePrice,
-        lastRestockDate: b.createdAt,
-      });
-    }
-  });
+  // Distinct products supplied, paginated in the DB (default 20), most recently restocked first
+  const { page, limit, skip } = getPagination({ page: query.page, limit: query.limit || 20 });
+  const batchWhere = { supplierId: supplier.id };
+
+  const [allGroups, pageGroups] = await Promise.all([
+    prisma.inventoryBatch.groupBy({ by: ['productId'], where: batchWhere }),
+    prisma.inventoryBatch.groupBy({
+      by: ['productId'],
+      where: batchWhere,
+      _max: { createdAt: true },
+      orderBy: { _max: { createdAt: 'desc' } },
+      skip,
+      take: limit,
+    }),
+  ]);
+
+  const productIds = pageGroups.map((g) => g.productId);
+  const latestBatches = productIds.length
+    ? await prisma.inventoryBatch.findMany({
+        where: { ...batchWhere, productId: { in: productIds } },
+        orderBy: { createdAt: 'desc' },
+        distinct: ['productId'],
+        select: {
+          productId: true,
+          purchasePrice: true,
+          createdAt: true,
+          product: { select: { id: true, name: true, shortName: true, code: true } },
+        },
+      })
+    : [];
+  const latestByProduct = new Map(latestBatches.map((b) => [b.productId, b]));
+
+  const products = productIds
+    .map((pid) => latestByProduct.get(pid))
+    .filter((b) => b && b.product)
+    .map((b) => ({
+      productId: b.productId,
+      name: b.product.name,
+      shortName: b.product.shortName || b.product.name,
+      code: b.product.code,
+      lastPurchasePrice: b.purchasePrice,
+      lastRestockDate: b.createdAt,
+    }));
 
   return {
     supplier: {
@@ -249,7 +270,8 @@ async function getSupplierProducts(id, shopId) {
       phone: supplier.phone,
       suppliedProducts: supplier.suppliedProducts,
     },
-    products: Array.from(productMap.values()),
+    products,
+    pagination: getPaginationMeta(allGroups.length, page, limit),
   };
 }
 

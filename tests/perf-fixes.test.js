@@ -155,6 +155,30 @@ describe('Perf / correctness fixes', () => {
     });
   });
 
+  describe('POS catalogue', () => {
+    it('orders by name, pages by cursor without gaps, counts with search, returns availableStock', async () => {
+      await createProductWithStock({ name: 'PF Cat C', minStock: 1, quantity: 7 });
+      await createProductWithStock({ name: 'PF Cat A', minStock: 1, quantity: 3 });
+      await createProductWithStock({ name: 'PF Cat B', minStock: 1, quantity: 5 });
+
+      const page1 = await request(app)
+        .get('/api/pos/catalogue?search=PF%20Cat&limit=2')
+        .set('Authorization', `Bearer ${token}`);
+      expect(page1.statusCode).toEqual(200);
+      const p1 = page1.body.data;
+      expect(p1.catalogue.map((p) => p.name)).toEqual(['PF Cat A', 'PF Cat B']);
+      expect(p1.catalogue[0].availableStock).toEqual(3);
+      expect(p1.pagination.totalCount).toEqual(3);
+      expect(p1.pagination.hasNextPage).toBe(true);
+
+      const page2 = await request(app)
+        .get(`/api/pos/catalogue?search=PF%20Cat&limit=2&cursor=${p1.pagination.nextCursor}`)
+        .set('Authorization', `Bearer ${token}`);
+      expect(page2.body.data.catalogue.map((p) => p.name)).toEqual(['PF Cat C']);
+      expect(page2.body.data.pagination.hasNextPage).toBe(false);
+    });
+  });
+
   describe('Socket.IO handshake auth', () => {
     const run = (handshake) => new Promise((resolve) => {
       const socket = { handshake, data: {} };
