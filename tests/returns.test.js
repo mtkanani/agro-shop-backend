@@ -163,9 +163,17 @@ describe('Sales Return + Purchase Return Management Test Suite', () => {
     const batch = await prisma.inventoryBatch.findUnique({ where: { id: batch1.id } });
     expect(batch.quantity).toEqual(43);
 
-    // Check Invoice Payment Status (PARTIALLY_RETURNED)
+    // Return status is tracked separately; the bill stays in the pending-due lists with 6300 left
     const updatedInvoice = await prisma.invoice.findUnique({ where: { id: invoice1.id } });
-    expect(updatedInvoice.paymentStatus).toBe('PARTIALLY_RETURNED');
+    expect(updatedInvoice.returnStatus).toBe('PARTIALLY_RETURNED');
+    expect(updatedInvoice.paymentStatus).toBe('PARTIAL');
+    expect(updatedInvoice.returnCredit).toEqual(2700);
+
+    const summaryRes = await request(app)
+      .get(`/api/v1/farmer-credit/farmers/${farmerA.id}/bills-summary`)
+      .set('Authorization', `Bearer ${tokenOwnerA}`);
+    expect(summaryRes.statusCode).toEqual(200);
+    expect(JSON.stringify(summaryRes.body)).toContain('6300');
   });
 
   // Test 2: Over-Return Quantity Rejection
@@ -267,6 +275,52 @@ describe('Sales Return + Purchase Return Management Test Suite', () => {
     // Stock Quantity decremented back (38 - 3 = 35)
     const batch = await prisma.inventoryBatch.findUnique({ where: { id: batch1.id } });
     expect(batch.quantity).toEqual(35);
+
+    // Invoice back to its original state
+    const inv = await prisma.invoice.findUnique({ where: { id: invoice1.id } });
+    expect(inv.returnStatus).toBe('NONE');
+    expect(inv.returnCredit).toEqual(0);
+    expect(inv.paymentStatus).toBe('UNPAID');
+
+    // Reversing twice is rejected and does not touch the khata again
+    const again = await request(app)
+      .post(`/api/v1/returns/sales/${salesReturnId}/reverse`)
+      .set('Authorization', `Bearer ${tokenOwnerA}`)
+      .send({ reason: 'double tap' });
+    expect(again.statusCode).toEqual(400);
+    const farmerAfter = await prisma.farmer.findUnique({ where: { id: farmerA.id } });
+    expect(farmerAfter.khataBalance).toEqual(9000);
+  });
+
+  // Test 5b: Returning everything on a credit bill settles it and marks it FULLY_RETURNED
+  it('POST /api/v1/returns/sales - full return marks FULLY_RETURNED and PAID, without restoring more than the due', async () => {
+    const res = await request(app)
+      .post('/api/v1/returns/sales')
+      .set('Authorization', `Bearer ${tokenOwnerA}`)
+      .send({
+        invoiceId: invoice1.id,
+        items: [{ invoiceItemId: invoice1.items[0].id, quantity: 10, condition: 'GOOD' }],
+        reason: 'DAMAGED',
+        refundMethod: 'ADJUST_DUE',
+      });
+    expect(res.statusCode).toEqual(201);
+
+    const inv = await prisma.invoice.findUnique({ where: { id: invoice1.id } });
+    expect(inv.returnStatus).toBe('FULLY_RETURNED');
+    expect(inv.paymentStatus).toBe('PAID');
+    expect(inv.returnCredit).toEqual(9000);
+
+    const farmer = await prisma.farmer.findUnique({ where: { id: farmerA.id } });
+    expect(farmer.khataBalance).toEqual(0);
+
+    // Reverse it so the remaining tests see the original bill
+    const rev = await request(app)
+      .post(`/api/v1/returns/sales/${res.body.data.id}/reverse`)
+      .set('Authorization', `Bearer ${tokenOwnerA}`)
+      .send({ reason: 'undo' });
+    expect(rev.statusCode).toEqual(200);
+    const restored = await prisma.farmer.findUnique({ where: { id: farmerA.id } });
+    expect(restored.khataBalance).toEqual(9000);
   });
 
   // Test 6: Multi-Tenant Security Guard - Shop B cannot return Shop A invoice

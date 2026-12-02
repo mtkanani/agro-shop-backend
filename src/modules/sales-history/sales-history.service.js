@@ -1,6 +1,7 @@
 const { prisma } = require('../../config/database');
 const { getPagination, getPaginationMeta } = require('../../utils/pagination');
 const { paginateThroughQuery } = require('../../utils/paginationLoop');
+const { invoiceDue } = require('../../utils/invoiceDue');
 
 /**
  * Resolves date ranges from either ISO date strings or preset timeframes
@@ -230,7 +231,7 @@ async function getSalesHistory(shopId, query = {}) {
       0
     );
     const totalQuantitySold = (inv.items || []).reduce((sum, it) => sum + (it.quantity || 0), 0);
-    const balanceDue = Math.max(0, inv.totalAmount - inv.paidAmount);
+    const balanceDue = invoiceDue(inv);
 
     return {
       id: inv.id,
@@ -526,7 +527,7 @@ async function getFarmerSalesTimeline(shopId, farmerId, query = {}) {
     prisma.invoice.aggregate({
       where: { shopId, farmerId },
       _count: { id: true },
-      _sum: { totalAmount: true, paidAmount: true },
+      _sum: { totalAmount: true, paidAmount: true, returnCredit: true },
       _avg: { totalAmount: true },
     }),
     prisma.invoiceItem.groupBy({
@@ -576,7 +577,7 @@ async function getFarmerSalesTimeline(shopId, farmerId, query = {}) {
       totalPurchasesCount: lifetimeAgg._count.id || 0,
       lifetimeSpend: lifetimeTotal,
       lifetimePaid,
-      lifetimeOutstandingDue: Math.max(0, lifetimeTotal - lifetimePaid),
+      lifetimeOutstandingDue: invoiceDue(lifetimeAgg._sum),
       averageBillValue: lifetimeAgg._count.id ? Math.round(((lifetimeAgg._avg.totalAmount || 0) * 100)) / 100 : 0,
     },
     topPurchasedProducts,
@@ -646,7 +647,7 @@ async function getSaleDetailById(shopId, invoiceId) {
   return {
     ...invoice,
     summary: {
-      balanceDue: Math.max(0, invoice.totalAmount - invoice.paidAmount),
+      balanceDue: invoiceDue(invoice),
       totalReturnedAmount: totalReturned,
       netPayable: Math.max(0, invoice.totalAmount - totalReturned),
     },
@@ -755,7 +756,7 @@ async function exportSalesHistory(shopId, query = {}) {
             'Discount': inv.discount,
             'Total Amount': inv.totalAmount,
             'Paid Amount': inv.paidAmount,
-            'Balance Due': Math.max(0, inv.totalAmount - inv.paidAmount),
+            'Balance Due': invoiceDue(inv),
             'Payment Status': inv.paymentStatus,
             'Payment Method': inv.paymentMethod,
             'Billed By': inv.user ? inv.user.fullName : '',

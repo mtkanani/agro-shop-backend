@@ -28,6 +28,7 @@ function formatDate(date) {
 }
 
 const { t } = require('../i18n');
+const { invoiceDue } = require('../utils/invoiceDue');
 
 /**
  * Formats a farmer bill statement for WhatsApp in chosen language (en, gu, gujlish)
@@ -55,7 +56,7 @@ function formatFarmerBillsWhatsAppMessage({ shop, farmer, billType, bills, summa
   } else {
     message += `📄 *${t('whatsapp.billBreakdown', selectedLang)} (${bills.length} ${t('billing.invoice', selectedLang)}):*\n`;
     bills.slice(0, 10).forEach((inv, index) => {
-      const due = Math.max(0, inv.totalAmount - inv.paidAmount);
+      const due = invoiceDue(inv);
       const statusIcon = inv.paymentStatus === 'PAID' ? '✅' : inv.paymentStatus === 'PARTIAL' ? '⚠️' : '❌';
       message += `${index + 1}. *${inv.invoiceNumber}* (${formatDate(inv.createdAt)})\n`;
       message += `   ${t('whatsapp.amount', selectedLang)}: ₹${formatCurrency(inv.totalAmount)} | ${t('whatsapp.paid', selectedLang)}: ₹${formatCurrency(inv.paidAmount)}`;

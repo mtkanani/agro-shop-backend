@@ -1,6 +1,7 @@
 const { prisma } = require('../../config/database');
 const { getPagination, getPaginationMeta } = require('../../utils/pagination');
 const { invalidateDashboardCache } = require('../../utils/cache');
+const { statusForDue } = require('../../utils/invoiceDue');
 
 async function recordPayment(data) {
   const shopId = data.shopId;
@@ -99,11 +100,11 @@ async function recordPayment(data) {
       if (invoiceRows.count > 0) {
         const invoice = await tx.invoice.findUnique({
           where: { id: data.invoiceId },
-          select: { paidAmount: true, totalAmount: true },
+          select: { paidAmount: true, totalAmount: true, returnCredit: true },
         });
         await tx.invoice.update({
           where: { id: data.invoiceId },
-          data: { paymentStatus: invoice.paidAmount < invoice.totalAmount ? 'PARTIAL' : 'PAID' },
+          data: { paymentStatus: statusForDue(invoice) },
         });
       }
     }

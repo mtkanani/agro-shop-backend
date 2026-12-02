@@ -3,6 +3,7 @@ const path = require('path');
 const { prisma } = require('../../config/database');
 const { getPagination, getPaginationMeta } = require('../../utils/pagination');
 const { paginateThroughQuery } = require('../../utils/paginationLoop');
+const { invoiceDue } = require('../../utils/invoiceDue');
 
 const EXPORTS_DIR = path.join(__dirname, '../../../uploads/exports');
 if (!fs.existsSync(EXPORTS_DIR)) {
@@ -56,7 +57,7 @@ async function fetchExportData(type, shopId, fromDate, toDate) {
               FarmerPhone: inv.farmer ? inv.farmer.phone : '',
               TotalAmount: inv.totalAmount,
               PaidAmount: inv.paidAmount,
-              DueAmount: inv.totalAmount - inv.paidAmount,
+              DueAmount: invoiceDue(inv),
               PaymentMethod: inv.paymentMethod,
               PaymentStatus: inv.paymentStatus,
             });
@@ -228,7 +229,7 @@ async function fetchExportData(type, shopId, fromDate, toDate) {
               FarmerPhone: inv.farmer ? inv.farmer.phone : 'N/A',
               TotalAmount: inv.totalAmount,
               PaidAmount: inv.paidAmount,
-              OutstandingDue: inv.totalAmount - inv.paidAmount,
+              OutstandingDue: invoiceDue(inv),
               Status: inv.paymentStatus,
             });
           }

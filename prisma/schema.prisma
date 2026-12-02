@@ -467,7 +467,9 @@ model Invoice {
   discount      Float    @default(0)
   totalAmount   Float
   paidAmount    Float    @default(0)
-  paymentStatus String   @default("PAID") // PAID, PARTIAL, UNPAID
+  paymentStatus String   @default("PAID") // PAID, PARTIAL, UNPAID, CANCELLED
+  returnStatus  String   @default("NONE") // NONE, PARTIALLY_RETURNED, FULLY_RETURNED
+  returnCredit  Float    @default(0) // part of the due settled by sales returns (not cash)
   paymentMethod String   @default("CASH") // CASH, UPI, BANK_TRANSFER, KHATA, CHEQUE
   notes         String?
   createdAt     DateTime @default(now())

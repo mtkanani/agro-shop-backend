@@ -4,6 +4,7 @@ const { getPagination, getPaginationMeta } = require('../../utils/pagination');
 const { emitShopEvent } = require('../../config/socket');
 const { logAuditAction } = require('../../utils/auditLogger');
 const { istParts, startOfDayIST, endOfDayIST, istDateKey } = require('../../utils/dateRange');
+const { invoiceDue } = require('../../utils/invoiceDue');
 
 const MAX_NUMBER_COLLISION_RETRIES = 3;
 
@@ -560,7 +561,7 @@ async function getInvoiceReceipt(id, shopId) {
       taxAmount: 0,
       totalAmount: invoice.totalAmount,
       paidAmount: invoice.paidAmount,
-      dueAmount: Math.max(0, invoice.totalAmount - invoice.paidAmount),
+      dueAmount: invoiceDue(invoice),
       paymentStatus: invoice.paymentStatus,
       paymentMethod: invoice.paymentMethod,
     },
@@ -634,7 +635,7 @@ async function cancelInvoice(invoiceId, shopId, userId, reason = 'Customer Cance
     }
 
     // 2. Khata Reversal: atomic clamped decrement (never below 0), balanceAfter read from the updated row
-    const remainingDue = Math.max(0, invoice.totalAmount - invoice.paidAmount);
+    const remainingDue = invoiceDue(invoice);
     if (remainingDue > 0 && invoice.farmerId) {
       const rows = await tx.$queryRaw`
         UPDATE farmers SET "khataBalance" = GREATEST(0, "khataBalance" - ${remainingDue}), "updatedAt" = NOW()
@@ -713,7 +714,7 @@ async function getBillingSummary(shopId, query = {}) {
   };
 
   const [totals, byMethod] = await Promise.all([
-    prisma.invoice.aggregate({ where, _sum: { totalAmount: true, paidAmount: true }, _count: { id: true } }),
+    prisma.invoice.aggregate({ where, _sum: { totalAmount: true, paidAmount: true, returnCredit: true }, _count: { id: true } }),
     prisma.invoice.groupBy({ by: ['paymentMethod'], where, _sum: { paidAmount: true } }),
   ]);
 

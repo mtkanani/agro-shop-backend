@@ -53,6 +53,7 @@ async function sendEmail({ to, subject, html, text }) {
 }
 
 const { t } = require('../i18n');
+const { invoiceDue } = require('../utils/invoiceDue');
 
 async function sendOtpEmail({ to, otp, purpose, lang = 'en' }) {
   console.log(`\n==================================================`);
@@ -120,7 +121,7 @@ async function sendFarmerBillsEmail({ to, shop, farmer, billType, bills, summary
   const subject = `${shopName} - ${typeTitle} for ${farmer.name}`;
 
   const billRowsHtml = (bills || []).map((inv, idx) => {
-    const due = Math.max(0, (inv.totalAmount || 0) - (inv.paidAmount || 0));
+    const due = invoiceDue(inv);
     const statusBg = inv.paymentStatus === 'PAID' ? '#dcfce7' : inv.paymentStatus === 'PARTIAL' ? '#fef3c7' : '#fee2e2';
     const statusText = inv.paymentStatus === 'PAID' ? '#15803d' : inv.paymentStatus === 'PARTIAL' ? '#b45309' : '#b91c1c';
     const itemsCount = inv.items ? `${inv.items.length} item(s)` : '-';

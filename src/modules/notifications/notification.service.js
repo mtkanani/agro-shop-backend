@@ -1,6 +1,7 @@
 const { prisma } = require('../../config/database');
 const { getPagination, getPaginationMeta } = require('../../utils/pagination');
 const { istDateKey } = require('../../utils/dateRange');
+const { invoiceDue } = require('../../utils/invoiceDue');
 
 // Priority mappings
 const PRIORITY_MAP = {
@@ -273,13 +274,14 @@ async function evaluateCreditAlerts(shopId) {
         invoiceNumber: true,
         totalAmount: true,
         paidAmount: true,
+        returnCredit: true,
         farmer: { select: { id: true, name: true } },
       },
     });
 
     const alerts = [];
     for (const inv of overdueInvoices) {
-      const due = inv.totalAmount - inv.paidAmount;
+      const due = invoiceDue(inv);
       if (due > 0 && inv.farmer) {
         alerts.push({
           type: 'OVERDUE_CREDIT',

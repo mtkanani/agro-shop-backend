@@ -1,11 +1,41 @@
 const { prisma } = require('../../config/database');
 const { getPagination, getPaginationMeta } = require('../../utils/pagination');
 const { invalidateDashboardCache } = require('../../utils/cache');
+const { invoiceDue, statusForDue } = require('../../utils/invoiceDue');
 
 // Lazy require avoids a load-order cycle with the notifications module
 function createNotificationFromEvent(shopId, payload) {
   const notificationService = require('../notifications/notification.service');
   return notificationService.createNotificationFromEvent(shopId, payload);
+}
+
+/**
+ * Apply a change in return credit to an invoice and recompute its return and payment status.
+ * creditDelta > 0 when a return settles part of the due, < 0 when a return is reversed.
+ */
+async function syncInvoiceAfterReturn(tx, invoiceId, creditDelta) {
+  const [inv, completedItems] = await Promise.all([
+    tx.invoice.findUnique({
+      where: { id: invoiceId },
+      select: { totalAmount: true, paidAmount: true, returnCredit: true, paymentStatus: true, items: { select: { quantity: true } } },
+    }),
+    tx.salesReturnItem.aggregate({
+      where: { salesReturn: { invoiceId, status: 'COMPLETED' } },
+      _sum: { quantity: true },
+    }),
+  ]);
+
+  const soldQty = inv.items.reduce((sum, i) => sum + i.quantity, 0);
+  const returnedQty = completedItems._sum.quantity || 0;
+  const returnStatus = returnedQty <= 0 ? 'NONE' : returnedQty >= soldQty ? 'FULLY_RETURNED' : 'PARTIALLY_RETURNED';
+  const returnCredit = Math.max(0, (inv.returnCredit || 0) + creditDelta);
+  const paymentStatus =
+    inv.paymentStatus === 'CANCELLED' ? 'CANCELLED' : statusForDue({ ...inv, returnCredit });
+
+  await tx.invoice.update({
+    where: { id: invoiceId },
+    data: { returnStatus, returnCredit, paymentStatus },
+  });
 }
 
 async function generateSalesReturnNumber(shopId, tx) {
@@ -148,12 +178,17 @@ async function createSalesReturn(shopId, userId, data) {
     });
 
     // Financial Reversal & Khata Ledger Adjustment
+    let dueReduction = 0;
     if (invoice.farmerId) {
-      const invoiceDue = Math.max(0, invoice.totalAmount - invoice.paidAmount);
-      let dueReduction = 0;
+      // Read inside the transaction so earlier returns' credits are counted
+      const current = await tx.invoice.findUnique({
+        where: { id: invoice.id },
+        select: { totalAmount: true, paidAmount: true, returnCredit: true },
+      });
+      const dueNow = invoiceDue(current);
 
-      if (refundMethod === 'ADJUST_DUE' || invoiceDue > 0) {
-        dueReduction = Math.min(invoiceDue, totalReturnAmount);
+      if (refundMethod === 'ADJUST_DUE' || dueNow > 0) {
+        dueReduction = Math.min(dueNow, totalReturnAmount);
       }
 
       if (dueReduction > 0) {
@@ -178,26 +213,8 @@ async function createSalesReturn(shopId, userId, data) {
       }
     }
 
-    // Update Invoice Payment Status
-    const allCompletedReturns = await tx.salesReturn.findMany({
-      where: { invoiceId: invoice.id, status: 'COMPLETED' },
-      include: { items: true },
-    });
-
-    let totalReturnedAllItems = 0;
-    allCompletedReturns.forEach((sr) => {
-      sr.items.forEach((sri) => {
-        totalReturnedAllItems += sri.quantity;
-      });
-    });
-
-    const totalInvoiceItemsQty = invoice.items.reduce((sum, i) => sum + i.quantity, 0);
-    const newStatus = totalReturnedAllItems >= totalInvoiceItemsQty ? 'FULLY_RETURNED' : 'PARTIALLY_RETURNED';
-
-    await tx.invoice.update({
-      where: { id: invoice.id },
-      data: { paymentStatus: newStatus },
-    });
+    // Return status lives in its own field; paymentStatus keeps describing money owed
+    await syncInvoiceAfterReturn(tx, invoice.id, dueReduction);
 
     // Write AuditLog
     await tx.auditLog.create({
@@ -312,6 +329,17 @@ async function reverseSalesReturn(shopId, userId, returnId, reason) {
   }
 
   return await prisma.$transaction(async (tx) => {
+    // Claim the reversal first so two concurrent requests can't both reverse it
+    const claimed = await tx.salesReturn.updateMany({
+      where: { id: returnId, shopId, status: { not: 'REVERSED' } },
+      data: { status: 'REVERSED', notes: `${salesReturn.notes || ''} [REVERSED: ${reason}]` },
+    });
+    if (claimed.count === 0) {
+      const err = new Error('Sales return has already been reversed');
+      err.statusCode = 400;
+      throw err;
+    }
+
     // Reverse Stock IN
     for (const item of salesReturn.items) {
       if (item.condition === 'GOOD' && item.batchId) {
@@ -334,15 +362,20 @@ async function reverseSalesReturn(shopId, userId, returnId, reason) {
       }
     }
 
-    // Restore Farmer Balance if due was adjusted
+    // Restore only the due that this return actually settled (recorded in its khata entry)
+    let restoredDue = 0;
     if (salesReturn.farmerId) {
-      await tx.farmer.update({
-        where: { id: salesReturn.farmerId },
-        data: { khataBalance: { increment: salesReturn.returnAmount } },
+      const adjustments = await tx.khataTransaction.aggregate({
+        where: { shopId, referenceType: 'SALES_RETURN', referenceId: salesReturn.id },
+        _sum: { amount: true },
       });
+      restoredDue = adjustments._sum.amount || 0;
+    }
 
-      const updatedFarmer = await tx.farmer.findUnique({
+    if (restoredDue > 0) {
+      const updatedFarmer = await tx.farmer.update({
         where: { id: salesReturn.farmerId },
+        data: { khataBalance: { increment: restoredDue } },
         select: { khataBalance: true },
       });
 
@@ -351,8 +384,8 @@ async function reverseSalesReturn(shopId, userId, returnId, reason) {
           shopId,
           farmerId: salesReturn.farmerId,
           type: 'DEBIT',
-          amount: salesReturn.returnAmount,
-          balanceAfter: updatedFarmer ? updatedFarmer.khataBalance : 0,
+          amount: restoredDue,
+          balanceAfter: updatedFarmer.khataBalance,
           referenceType: 'SALES_RETURN_REVERSAL',
           referenceId: salesReturn.id,
           description: `Reversal of Sales Return ${salesReturn.returnNumber}`,
@@ -360,10 +393,9 @@ async function reverseSalesReturn(shopId, userId, returnId, reason) {
       });
     }
 
-    const updated = await tx.salesReturn.update({
-      where: { id: returnId },
-      data: { status: 'REVERSED', notes: `${salesReturn.notes || ''} [REVERSED: ${reason}]` },
-    });
+    await syncInvoiceAfterReturn(tx, salesReturn.invoiceId, -restoredDue);
+
+    const updated = await tx.salesReturn.findUnique({ where: { id: returnId } });
 
     await tx.auditLog.create({
       data: {

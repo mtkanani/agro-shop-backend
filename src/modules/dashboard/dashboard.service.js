@@ -4,6 +4,7 @@ const { memoryCache } = require('../../utils/cache');
 const { getPagination, getPaginationMeta } = require('../../utils/pagination');
 const { aggregateSoldItems, aggregateBatchPurchases } = require('../../utils/salesAggregates');
 const { getStockStatusCounts, getLowStockPage } = require('../../utils/stockLevels');
+const { invoiceDue } = require('../../utils/invoiceDue');
 
 async function getDashboardSummary(shopId, query = {}) {
   if (!shopId) {
@@ -57,7 +58,7 @@ async function getDashboardSummary(shopId, query = {}) {
         paymentStatus: { in: ['UNPAID', 'PARTIAL'] },
         createdAt: { lte: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000) },
       },
-      _sum: { totalAmount: true, paidAmount: true },
+      _sum: { totalAmount: true, paidAmount: true, returnCredit: true },
     }),
     // Total active farmers count
     prisma.farmer.count({
@@ -91,7 +92,7 @@ async function getDashboardSummary(shopId, query = {}) {
   // 4. Credit Calculation
   const outstanding = Math.max(0, farmerAgg._sum.khataBalance || 0);
   const farmersWithDue = farmerAgg._count.id || 0;
-  const overdue = Math.max(0, (overdueAgg._sum.totalAmount || 0) - (overdueAgg._sum.paidAmount || 0));
+  const overdue = invoiceDue(overdueAgg._sum);
 
   // 5. Inventory Stock Status
   const { lowStock, outOfStock } = stockCounts;
@@ -243,7 +244,7 @@ async function getRecentSales(shopId, limit = 10) {
     farmerPhone: inv.farmer ? inv.farmer.phone : 'N/A',
     totalAmount: inv.totalAmount,
     paidAmount: inv.paidAmount,
-    dueAmount: Math.max(0, inv.totalAmount - inv.paidAmount),
+    dueAmount: invoiceDue(inv),
     paymentStatus: inv.paymentStatus,
     paymentMethod: inv.paymentMethod,
     createdAt: inv.createdAt,

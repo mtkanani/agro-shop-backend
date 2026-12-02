@@ -6,6 +6,7 @@ const emailService = require('../../services/email.service');
 const whatsappService = require('../../services/whatsapp.service');
 const { invalidateDashboardCache } = require('../../utils/cache');
 const { startOfDayIST, endOfDayIST } = require('../../utils/dateRange');
+const { invoiceDue, statusForDue } = require('../../utils/invoiceDue');
 
 /** Run a transaction, retrying a couple of times when a generated document number collides (P2002). */
 async function withNumberRetry(run, attempts = 3) {
@@ -71,7 +72,7 @@ async function getCreditOverview(shopId) {
         paymentStatus: { in: ['UNPAID', 'PARTIAL'] },
         createdAt: { lte: thirtyDaysAgo },
       },
-      _sum: { totalAmount: true, paidAmount: true },
+      _sum: { totalAmount: true, paidAmount: true, returnCredit: true },
     }),
     // Payments received today
     prisma.payment.aggregate({
@@ -89,15 +90,15 @@ async function getCreditOverview(shopId) {
         createdAt: { gte: startOfDay, lte: endOfDay },
         paymentStatus: { in: ['UNPAID', 'PARTIAL'] },
       },
-      _sum: { totalAmount: true, paidAmount: true },
+      _sum: { totalAmount: true, paidAmount: true, returnCredit: true },
     }),
   ]);
 
   const totalOutstanding = Math.max(0, outstandingAgg._sum.khataBalance || 0);
   const farmersWithDue = farmersWithDueCount || 0;
   const paymentsToday = Math.max(0, paymentsTodayAgg._sum.amount || 0);
-  const totalOverdue = Math.max(0, (overdueAgg._sum.totalAmount || 0) - (overdueAgg._sum.paidAmount || 0));
-  const creditSalesToday = Math.max(0, (invoicesTodayAgg._sum.totalAmount || 0) - (invoicesTodayAgg._sum.paidAmount || 0));
+  const totalOverdue = invoiceDue(overdueAgg._sum);
+  const creditSalesToday = invoiceDue(invoicesTodayAgg._sum);
 
   return {
     totalOutstanding,
@@ -137,7 +138,7 @@ async function getFarmerCreditList(shopId, query = {}) {
       include: {
         invoices: {
           where: { paymentStatus: { in: ['UNPAID', 'PARTIAL'] } },
-          select: { id: true, invoiceNumber: true, totalAmount: true, paidAmount: true, createdAt: true },
+          select: { id: true, invoiceNumber: true, totalAmount: true, paidAmount: true, returnCredit: true, createdAt: true },
           orderBy: { createdAt: 'asc' },
         },
       },
@@ -150,7 +151,7 @@ async function getFarmerCreditList(shopId, query = {}) {
     let overdueAmount = 0;
     farmer.invoices.forEach((inv) => {
       if (new Date(inv.createdAt) <= thirtyDaysAgo) {
-        overdueAmount += Math.max(0, inv.totalAmount - inv.paidAmount);
+        overdueAmount += invoiceDue(inv);
       }
     });
 
@@ -215,7 +216,7 @@ async function getOverdueInvoices(shopId, query = {}) {
   const formattedInvoices = invoices.map((inv) => {
     const createdDate = new Date(inv.createdAt);
     const daysOverdue = Math.floor((now - createdDate) / (1000 * 60 * 60 * 24)) - 30;
-    const remainingDue = Math.max(0, inv.totalAmount - inv.paidAmount);
+    const remainingDue = invoiceDue(inv);
 
     return {
       id: inv.id,
@@ -240,7 +241,7 @@ async function getFarmerCreditSummary(farmerId, shopId) {
     where: { id: farmerId, shopId },
     include: {
       invoices: {
-        select: { id: true, invoiceNumber: true, totalAmount: true, paidAmount: true, paymentStatus: true, createdAt: true },
+        select: { id: true, invoiceNumber: true, totalAmount: true, paidAmount: true, returnCredit: true, paymentStatus: true, createdAt: true },
         orderBy: { createdAt: 'desc' },
       },
       payments: {
@@ -264,7 +265,7 @@ async function getFarmerCreditSummary(farmerId, shopId) {
   farmer.invoices.forEach((inv) => {
     totalCreditSales += inv.totalAmount;
     if (['UNPAID', 'PARTIAL'].includes(inv.paymentStatus) && new Date(inv.createdAt) <= thirtyDaysAgo) {
-      overdueAmount += Math.max(0, inv.totalAmount - inv.paidAmount);
+      overdueAmount += invoiceDue(inv);
     }
   });
 
@@ -418,7 +419,7 @@ async function recordFarmerPayment(userId, shopId, data) {
     for (const inv of targetInvoices) {
       if (remainingToAllocate <= 0) break;
 
-      const invDue = Math.max(0, inv.totalAmount - inv.paidAmount);
+      const invDue = invoiceDue(inv);
       if (invDue > 0) {
         const allocate = Math.min(remainingToAllocate, invDue);
 
@@ -426,11 +427,11 @@ async function recordFarmerPayment(userId, shopId, data) {
         const updatedInv = await tx.invoice.update({
           where: { id: inv.id },
           data: { paidAmount: { increment: allocate } },
-          select: { paidAmount: true, totalAmount: true },
+          select: { paidAmount: true, totalAmount: true, returnCredit: true },
         });
         await tx.invoice.update({
           where: { id: inv.id },
-          data: { paymentStatus: updatedInv.paidAmount >= updatedInv.totalAmount ? 'PAID' : 'PARTIAL' },
+          data: { paymentStatus: statusForDue(updatedInv) },
         });
 
         await tx.paymentAllocation.create({
@@ -533,7 +534,7 @@ async function settleInvoiceDue(invoiceId, shopId, userId, data = {}) {
     throw err;
   }
 
-  const remainingDue = Math.max(0, invoice.totalAmount - invoice.paidAmount);
+  const remainingDue = invoiceDue(invoice);
   if (remainingDue <= 0) {
     const err = new Error('Invoice has no remaining due balance');
     err.statusCode = 400;
@@ -715,7 +716,8 @@ async function reversePayment(paymentId, shopId, userId, reason = 'Payment Rever
       const inv = await tx.invoice.findUnique({ where: { id: alloc.invoiceId } });
       if (inv) {
         const revertedPaid = Math.max(0, inv.paidAmount - alloc.amountAllocated);
-        const newStatus = revertedPaid <= 0 ? 'UNPAID' : 'PARTIAL';
+        const newStatus =
+          inv.paymentStatus === 'CANCELLED' ? 'CANCELLED' : statusForDue({ ...inv, paidAmount: revertedPaid });
         await tx.invoice.update({
           where: { id: inv.id },
           data: { paidAmount: revertedPaid, paymentStatus: newStatus },
@@ -892,6 +894,7 @@ async function getFarmerBillsSummary(farmerId, shopId) {
       invoiceNumber: true,
       totalAmount: true,
       paidAmount: true,
+      returnCredit: true,
       paymentStatus: true,
       createdAt: true,
     },
@@ -905,7 +908,7 @@ async function getFarmerBillsSummary(farmerId, shopId) {
   };
 
   invoices.forEach((inv) => {
-    const due = Math.max(0, inv.totalAmount - inv.paidAmount);
+    const due = invoiceDue(inv);
 
     // All
     summaries.ALL.count += 1;
@@ -996,7 +999,7 @@ async function sendFarmerBills(shopId, userId, farmerId, data) {
   bills.forEach((inv) => {
     totalAmount += inv.totalAmount;
     totalPaid += inv.paidAmount;
-    totalDue += Math.max(0, inv.totalAmount - inv.paidAmount);
+    totalDue += invoiceDue(inv);
   });
 
   const summary = {
