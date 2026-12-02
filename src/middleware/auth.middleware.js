@@ -1,6 +1,17 @@
 const { verifyAccessToken } = require('../utils/jwt');
 const { errorResponse } = require('../utils/response');
 const { prisma } = require('../config/database');
+const { memoryCache } = require('../utils/cache');
+
+const USER_CACHE_TTL_SECONDS = 60;
+const userCacheKey = (userId) => `auth_user:${userId}`;
+
+/**
+ * Drop the cached auth record for a user (call after status/role/shop/profile changes or logout).
+ */
+function invalidateUserAuthCache(userId) {
+  if (userId) memoryCache.del(userCacheKey(userId));
+}
 
 async function authenticate(req, res, next) {
   try {
@@ -27,19 +38,23 @@ async function authenticate(req, res, next) {
       return errorResponse(res, 'Invalid or expired access token', 401);
     }
 
-    // 4. Find user in database using Prisma (excluding passwords/hashes)
-    const user = await prisma.user.findUnique({
-      where: { id: decoded.userId },
-      select: {
-        id: true,
-        shopId: true,
-        role: true,
-        fullName: true,
-        email: true,
-        mobile: true,
-        status: true,
-      },
-    });
+    // 4. Find user (cached for 60s per user to avoid a DB round-trip on every request)
+    let user = memoryCache.get(userCacheKey(decoded.userId));
+    if (!user) {
+      user = await prisma.user.findUnique({
+        where: { id: decoded.userId },
+        select: {
+          id: true,
+          shopId: true,
+          role: true,
+          fullName: true,
+          email: true,
+          mobile: true,
+          status: true,
+        },
+      });
+      if (user) memoryCache.set(userCacheKey(decoded.userId), user, USER_CACHE_TTL_SECONDS);
+    }
 
     // 5. Verify user still exists in database
     if (!user) {
@@ -71,4 +86,5 @@ async function authenticate(req, res, next) {
 module.exports = {
   authenticate,
   authMiddleware: authenticate,
+  invalidateUserAuthCache,
 };

@@ -1,4 +1,5 @@
 const { prisma } = require('../../config/database');
+const { invalidateUserAuthCache } = require('../../middleware/auth.middleware');
 const { getPagination, getPaginationMeta } = require('../../utils/pagination');
 
 // Default Agricultural Settings
@@ -115,6 +116,7 @@ async function updateOwnerProfile(shopId, userId, data) {
     where: { id: userId },
     data,
   });
+  invalidateUserAuthCache(userId);
 
   await prisma.auditLog.create({
     data: {

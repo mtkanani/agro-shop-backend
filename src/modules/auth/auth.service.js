@@ -1,4 +1,5 @@
 const { prisma } = require('../../config/database');
+const { invalidateUserAuthCache } = require('../../middleware/auth.middleware');
 const { hashPassword, comparePassword } = require('../../utils/password');
 const { generateAuthTokens, verifyRefreshToken, verifyAccessToken } = require('../../utils/jwt');
 const { generateOTP } = require('../../utils/otp');
@@ -392,6 +393,7 @@ async function login(credentials) {
 }
 
 async function logout(userId, refreshToken) {
+  invalidateUserAuthCache(userId);
   if (refreshToken) {
     await prisma.refreshToken.deleteMany({
       where: { token: refreshToken },

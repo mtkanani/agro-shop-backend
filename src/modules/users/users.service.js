@@ -1,4 +1,5 @@
 const { prisma } = require('../../config/database');
+const { invalidateUserAuthCache } = require('../../middleware/auth.middleware');
 const { hashPassword } = require('../../utils/password');
 const { getPagination, getPaginationMeta } = require('../../utils/pagination');
 
@@ -102,7 +103,7 @@ async function getUserById(id) {
 }
 
 async function updateUser(id, data) {
-  return prisma.user.update({
+  const updated = await prisma.user.update({
     where: { id },
     data,
     select: {
@@ -116,6 +117,8 @@ async function updateUser(id, data) {
       updatedAt: true,
     },
   });
+  invalidateUserAuthCache(id);
+  return updated;
 }
 
 async function toggleUserStatus(id) {
@@ -128,11 +131,13 @@ async function toggleUserStatus(id) {
 
   const newStatus = user.status === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE';
 
-  return prisma.user.update({
+  const updated = await prisma.user.update({
     where: { id },
     data: { status: newStatus },
     select: { id: true, fullName: true, email: true, status: true },
   });
+  invalidateUserAuthCache(id);
+  return updated;
 }
 
 module.exports = {

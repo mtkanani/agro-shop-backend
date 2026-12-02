@@ -5,7 +5,7 @@ const env = require('./env');
 let databaseUrl = process.env.DATABASE_URL;
 if (databaseUrl && !databaseUrl.includes('connection_limit=')) {
   const separator = databaseUrl.includes('?') ? '&' : '?';
-  databaseUrl = `${databaseUrl}${separator}connection_limit=5&connect_timeout=15&pool_timeout=30`;
+  databaseUrl = `${databaseUrl}${separator}connection_limit=10&connect_timeout=15&pool_timeout=30`;
 }
 
 const prisma = new PrismaClient({

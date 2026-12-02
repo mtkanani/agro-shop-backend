@@ -119,6 +119,7 @@ model RefreshToken {
   expiresAt DateTime
   createdAt DateTime @default(now())
 
+  @@index([userId])
   @@map("refresh_tokens")
 }
 
@@ -221,6 +222,7 @@ model FarmerAddress {
   state     String?
   pincode   String?
 
+  @@index([farmerId])
   @@map("farmer_addresses")
 }
 
@@ -367,6 +369,8 @@ model InventoryBatch {
   @@index([supplierId])
   @@index([variantId])
   @@index([productId])
+  @@index([shopId, createdAt])
+  @@index([shopId, productId, batchNumber])
   @@map("inventory_batches")
 }
 
@@ -426,6 +430,7 @@ model Supplier {
   @@index([shopId, isActive])
   @@index([phone])
   @@index([name])
+  @@index([shopId, name])
   @@map("suppliers")
 }
 
@@ -502,6 +507,8 @@ model InvoiceItem {
   @@index([invoiceId])
   @@index([productId])
   @@index([batchId])
+  @@index([createdAt])
+  @@index([invoiceId, productId])
   @@map("invoice_items")
 }
 
@@ -700,6 +707,7 @@ model SalesReturn {
   @@unique([shopId, returnNumber])
   @@index([shopId, invoiceId])
   @@index([farmerId])
+  @@index([shopId, status, createdAt])
   @@map("sales_returns")
 }
 
@@ -748,6 +756,7 @@ model PurchaseReturn {
 
   @@unique([shopId, returnNumber])
   @@index([shopId, supplierId])
+  @@index([shopId, createdAt])
   @@map("purchase_returns")
 }
 
@@ -834,6 +843,7 @@ model ExportLog {
   status    String   @default("COMPLETED") // QUEUED, PROCESSING, COMPLETED, FAILED, EXPIRED
   createdAt DateTime @default(now())
 
+  @@index([shopId, createdAt])
   @@map("export_logs")
 }
 
@@ -851,6 +861,7 @@ model BackupLog {
   metadata  String?  // JSON metadata (version, record counts)
   createdAt DateTime @default(now())
 
+  @@index([shopId, createdAt])
   @@map("backup_logs")
 }
 

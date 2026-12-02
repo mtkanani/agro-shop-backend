@@ -23,11 +23,12 @@ async function startServer() {
 
     server.on('error', (err) => {
       if (err.code === 'EADDRINUSE') {
-        console.warn(`⚠️ Port ${targetPort} is in use, trying port ${targetPort + 1}...`);
-        listen(targetPort + 1);
+        // Fail fast: silently moving to another port makes the app unreachable at the configured PORT
+        console.error(`❌ Port ${targetPort} is already in use. Stop the other process or set a different PORT, then restart.`);
       } else {
         console.error('❌ Server startup error:', err);
       }
+      process.exit(1);
     });
 
     const gracefulShutdown = async (signal) => {

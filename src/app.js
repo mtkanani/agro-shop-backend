@@ -2,6 +2,7 @@ const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
 const morgan = require('morgan');
+const compression = require('compression');
 const swaggerUi = require('swagger-ui-express');
 
 const env = require('./config/env');
@@ -33,15 +34,21 @@ const { i18nMiddleware } = require('./middleware/i18n.middleware');
 
 const app = express();
 
+// Behind Render / reverse proxy: trust the first hop so req.ip and rate limiting see the real client IP
+app.set('trust proxy', 1);
+
 // Global Middlewares
 app.use(helmet());
 app.use(cors({ origin: env.CORS_ORIGIN }));
+app.use(compression());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(i18nMiddleware);
 
-if (env.NODE_ENV !== 'test') {
+if (env.NODE_ENV === 'development') {
   app.use(morgan('dev'));
+} else if (env.NODE_ENV !== 'test') {
+  app.use(morgan('combined'));
 }
 
 app.use(apiLimiter);

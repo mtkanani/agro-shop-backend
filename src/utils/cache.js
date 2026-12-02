@@ -4,8 +4,35 @@
  */
 
 class MemoryCache {
-  constructor() {
+  constructor(sweepIntervalMs = 60 * 1000) {
     this.cache = new Map();
+    // Periodically drop expired entries so keys that are never read again don't leak memory
+    this.sweepTimer = setInterval(() => this.sweep(), sweepIntervalMs);
+    if (typeof this.sweepTimer.unref === 'function') this.sweepTimer.unref();
+  }
+
+  /**
+   * Remove all expired entries
+   * @returns {number} number of removed keys
+   */
+  sweep() {
+    const now = Date.now();
+    let removed = 0;
+    for (const [key, item] of this.cache) {
+      if (now > item.expiry) {
+        this.cache.delete(key);
+        removed++;
+      }
+    }
+    return removed;
+  }
+
+  /**
+   * Delete a single key
+   * @param {string} key
+   */
+  del(key) {
+    this.cache.delete(key);
   }
 
   /**
